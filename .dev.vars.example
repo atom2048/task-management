@@ -1,0 +1,7 @@
+# Copy to .dev.vars for local development (wrangler dev). Never commit .dev.vars.
+# Production values are set with `wrangler secret put <NAME>`.
+GOOGLE_CLIENT_ID=your-google-client-id.apps.googleusercontent.com
+GOOGLE_CLIENT_SECRET=your-google-client-secret
+SESSION_SECRET=generate-a-random-string-of-at-least-32-chars
+# Optional: set to "1" to force the regex fallback extractor (no Workers AI call).
+AI_MOCK=0

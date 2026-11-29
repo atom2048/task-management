@@ -1,0 +1,34 @@
+# task-management — single Worker + Static Assets + D1 + Workers AI.
+# Production URL: https://task-management.yunedia.com (custom domain is
+# attached by the operator; see docs/DEPLOY.md). workers.dev stays disabled.
+
+name = "task-management"
+main = "src/worker/index.ts"
+compatibility_date = "2025-11-01"
+workers_dev = false
+
+[assets]
+directory = "./dist/client"
+binding = "ASSETS"
+not_found_handling = "single-page-application"
+# API and auth must always reach the Worker, never the asset fallback.
+run_worker_first = ["/api/*", "/auth/*"]
+
+[[d1_databases]]
+binding = "DB"
+database_name = "task-management-db"
+# Placeholder: replace with the real id from `wrangler d1 create task-management-db`.
+database_id = "00000000-0000-0000-0000-000000000000"
+migrations_dir = "migrations"
+
+[ai]
+binding = "AI"
+
+# Secrets (never commit values):
+#   wrangler secret put GOOGLE_CLIENT_ID
+#   wrangler secret put GOOGLE_CLIENT_SECRET
+#   wrangler secret put SESSION_SECRET
+# Local development uses .dev.vars instead (see .dev.vars.example).
+
+[observability]
+enabled = true

@@ -1,0 +1,160 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta
+      name="viewport"
+      content="width=device-width, initial-scale=1, viewport-fit=cover"
+    />
+    <meta name="theme-color" content="#ffffff" />
+    <meta
+      name="description"
+      content="A mobile-first AI task manager. Say what you need to do; AI organizes it."
+    />
+    <title>Tasks — AI Task Manager</title>
+    <link rel="manifest" href="/manifest.webmanifest" />
+    <link rel="icon" type="image/svg+xml" href="/icon.svg" />
+    <link rel="apple-touch-icon" href="/icon-192.png" />
+    <link rel="stylesheet" href="./styles.css" />
+  </head>
+  <body>
+    <div id="offline-banner" class="offline-banner" hidden>
+      <span data-i18n="pwa.offlineBanner"></span>
+    </div>
+
+    <!-- Sign-in view -->
+    <main id="signin-view" class="signin" hidden>
+      <div class="glass signin-card">
+        <div class="logo" aria-hidden="true">✓</div>
+        <h1 data-i18n="auth.signInTitle"></h1>
+        <p data-i18n="auth.signInText"></p>
+        <a class="google-btn" href="/auth/google">
+          <svg width="18" height="18" viewBox="0 0 48 48" aria-hidden="true">
+            <path fill="#FFC107" d="M43.6 20.1H42V20H24v8h11.3C33.7 32.7 29.2 36 24 36c-6.6 0-12-5.4-12-12s5.4-12 12-12c3.1 0 5.8 1.2 8 3l5.7-5.7C34.3 6.1 29.3 4 24 4 13 4 4 13 4 24s9 20 20 20 20-9 20-20c0-1.3-.1-2.6-.4-3.9z"/>
+            <path fill="#FF3D00" d="M6.3 14.7l6.6 4.8C14.7 15.1 19 12 24 12c3.1 0 5.8 1.2 8 3l5.7-5.7C34.3 6.1 29.3 4 24 4 16.3 4 9.7 8.3 6.3 14.7z"/>
+            <path fill="#4CAF50" d="M24 44c5.2 0 9.9-2 13.4-5.2l-6.2-5.2C29.2 35.1 26.7 36 24 36c-5.2 0-9.6-3.3-11.3-8l-6.5 5C9.5 39.6 16.2 44 24 44z"/>
+            <path fill="#1976D2" d="M43.6 20.1H42V20H24v8h11.3c-.8 2.2-2.2 4.2-4.1 5.6l6.2 5.2C36.9 39.2 44 34 44 24c0-1.3-.1-2.6-.4-3.9z"/>
+          </svg>
+          <span data-i18n="auth.signInWithGoogle"></span>
+        </a>
+        <label class="lang-label">
+          <span data-i18n="settings.language"></span>
+          <select id="signin-lang" class="lang-select" aria-label="Language"></select>
+        </label>
+      </div>
+    </main>
+
+    <!-- App view -->
+    <div id="app-view" class="app" hidden>
+      <header class="glass header">
+        <div class="header-title">
+          <span class="logo small" aria-hidden="true">✓</span>
+          <span data-i18n="app.name"></span>
+        </div>
+        <div class="header-actions">
+          <select id="app-lang" class="lang-select" aria-label="Language"></select>
+          <button id="signout-btn" class="ghost-btn" data-i18n="auth.signOut"></button>
+        </div>
+      </header>
+
+      <!-- Chat -->
+      <section id="chat-view" class="view" aria-label="Chat">
+        <div id="chat-empty" class="chat-empty">
+          <h2 data-i18n="chat.emptyTitle"></h2>
+          <p data-i18n="chat.emptyText"></p>
+        </div>
+        <div id="chat-list" class="chat-list" role="log" aria-live="polite"></div>
+        <form id="chat-form" class="glass composer">
+          <label class="sr-only" for="chat-input">Message</label>
+          <textarea
+            id="chat-input"
+            rows="1"
+            data-i18n-ph="chat.placeholder"
+            enterkeyhint="send"
+          ></textarea>
+          <button type="submit" id="chat-send" class="send-btn" aria-label="Send">
+            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+              <path d="M12 19V5m0 0-6 6m6-6 6 6" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/>
+            </svg>
+          </button>
+        </form>
+      </section>
+
+      <!-- Tasks -->
+      <section id="tasks-view" class="view" aria-label="Tasks" hidden>
+        <div class="tasks-tools">
+          <input
+            id="task-search"
+            type="search"
+            data-i18n-ph="tasks.search"
+            aria-label="Search tasks"
+          />
+          <div id="filter-chips" class="chips" role="tablist"></div>
+        </div>
+        <div id="task-list" class="task-list"></div>
+        <p id="task-empty" class="task-empty" data-i18n="tasks.empty" hidden></p>
+        <button id="task-add" class="fab" aria-label="New task">+</button>
+      </section>
+
+      <!-- Bottom navigation -->
+      <nav class="glass bottom-nav" aria-label="Main">
+        <button id="nav-chat" class="nav-btn active">
+          <svg width="22" height="22" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+            <path d="M21 12a8 8 0 0 1-8 8H4l2.3-2.9A8 8 0 1 1 21 12Z" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/>
+          </svg>
+          <span data-i18n="nav.chat"></span>
+        </button>
+        <button id="nav-tasks" class="nav-btn">
+          <svg width="22" height="22" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+            <path d="M9 6h11M9 12h11M9 18h11" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/>
+            <path d="m4 6 1 1 2-2M4 12l1 1 2-2M4 18l1 1 2-2" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
+          </svg>
+          <span data-i18n="nav.tasks"></span>
+        </button>
+      </nav>
+    </div>
+
+    <!-- Task editor sheet -->
+    <div id="sheet-backdrop" class="sheet-backdrop" hidden></div>
+    <section id="task-sheet" class="glass sheet" hidden role="dialog" aria-modal="true">
+      <h2 id="sheet-title" data-i18n="task.new"></h2>
+      <form id="task-form">
+        <label>
+          <span data-i18n="task.title"></span>
+          <input id="f-title" required maxlength="200" />
+        </label>
+        <label>
+          <span data-i18n="task.due"></span>
+          <input id="f-due" type="datetime-local" />
+        </label>
+        <div class="form-row">
+          <label>
+            <span data-i18n="task.priority"></span>
+            <select id="f-priority">
+              <option value="none"></option>
+              <option value="high"></option>
+              <option value="medium"></option>
+              <option value="low"></option>
+            </select>
+          </label>
+          <label>
+            <span data-i18n="task.category"></span>
+            <select id="f-category"></select>
+          </label>
+        </div>
+        <label>
+          <span data-i18n="task.notes"></span>
+          <textarea id="f-notes" rows="3" maxlength="1000"></textarea>
+        </label>
+        <div class="sheet-actions">
+          <button type="button" id="f-delete" class="danger-btn" data-i18n="task.delete"></button>
+          <span class="spacer"></span>
+          <button type="button" id="f-cancel" class="ghost-btn" data-i18n="task.cancel"></button>
+          <button type="submit" class="primary-btn" data-i18n="task.save"></button>
+        </div>
+      </form>
+    </section>
+
+    <script type="module" src="./main.ts"></script>
+  </body>
+</html>
