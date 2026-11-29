@@ -213,6 +213,45 @@
 | Cron 枠の上限 | Workers Free のアカウント全体の cron は5件までで、既存の他 Yunedia サービス（Connect、Network 本番/ステージング、Tools collect、Wadai）が全枠を使用済み。本アプリのスケジュール登録は error 10072 で拒否された | 他サービスの cron は変更しない。リマインダー配送は API リクエストに相乗りする相乗り実行（4分バケットで1リクエストが代表して実行）に切り替え、`scheduled` ハンドラは残置。cron 枠が空けば1コマンドで定時配送に移行できる（RUNBOOK 参照）。制約: アプリが一定時間使われていない間の定時配送は遅れる |
 | デプロイ時の秘密バインディング | アップロードメタデータに secret_text を名前だけで含めると error 10021 で失敗し、失敗した PUT でも壊れたデプロイメントが作られ得る（実際に発生し、直前の正常バージョンへロールバックして復旧した） | メタデータに秘密を含めない方式に統一。秘密はスクリプトレベルの設定としてプラットフォームが次バージョンへ自動で引き継ぐ（設定読み戻しで毎回検証する手順を deploy.py に組み込んだ） |
 
+### 12.8 リマインダー配送のイベント駆動化（Durable Objects Alarms、2026-11-29 追加指令）
+
+相乗り配送（§12.7）を暫定措置と位置づけ、SQLite-backed Durable Objects の Alarms API によるイベント駆動方式へ置き換える。新規 Cron・新規 D1 は消費しない。
+
+**Free プランの枠（2026-11-29 に公式ドキュメントで確認）**
+
+| 項目 | Free 枠 | 出典 |
+|---|---|---|
+| DO リクエスト（Alarm 発火・RPC 呼び出しを含む） | 100,000 回/日 | https://developers.cloudflare.com/durable-objects/platform/pricing/ |
+| DO Duration | 13,000 GB-s/日 | 同上 |
+| SQLite 行読み取り | 5,000,000 行/日 | 同上 |
+| SQLite 行書き込み（`setAlarm()` は1行書き込みとして計上） | 100,000 行/日 | 同上 |
+| DO 保存データ | アカウント合計 5 GB | 同上、https://developers.cloudflare.com/durable-objects/platform/limits/ |
+| バックエンド | Free で作成できるのは SQLite-backed のみ（KV-backed は Paid のみ） | 価格ページ脚注 |
+
+- 枠超過時はその種別の操作がエラーになるだけで課金は発生しない（Free の仕様）。月額0円の前提は構造的に保たれる。
+- Alarms の仕様（https://developers.cloudflare.com/durable-objects/api/alarms/）: DO あたり同時に1つだけ、`setAlarm` は上書き、実行は at-least-once で、ハンドラが例外を投げると2秒起点の指数バックオフで最大6回まで自動リトライされる。したがって `alarm()` は冪等でなければならない。
+
+**想定トラフィックでの消費見積もり**（アクティブ100ユーザー/日、各5回のリマインダー変更＋300件/日の発火を仮定）
+
+| 消費 | 見積もり | 枠に対する割合 |
+|---|---|---|
+| DO リクエスト（再スケジュール RPC 約700 + Alarm 発火 約300） | 約1,000回/日 | 1.0% |
+| 行書き込み（setAlarm は発火・再スケジュール時に時刻が変わる場合のみ） | 最大 約1,300行/日 | 1.3% |
+| Duration（1起動 50ms・128MB 換算 0.0064 GB-s） | 約6.4 GB-s/日 | 0.05% |
+
+100倍のトラフィックでも Free 枠内に収まる。
+
+**設計**
+
+- 正本は引き続き D1 の `reminders`。DO（クラス `ReminderScheduler`、ユーザー単位 `idFromName(userId)`）が保持するのは Alarm（次回通知時刻）だけであり、リマインダーの複製は持たない。DO が消えても D1 から再導出できる。
+- 再スケジュール契機: リマインダーを変えうる全 API 経路（/api/sync、/api/chat、/api/chat/confirm、/api/undo、/api/push/subscribe）の完了後、/api/me（起動時 reconcile、scheduler_state が1時間以上古い場合のみ）、繰り返し完了による次回生成（同じ同期経路に含まれる）。
+- Alarm は次回時刻が30日を超える場合は30日後に丸める（発火時に再導出するので取りこぼさない。文書化されていない上限への保険であり、追加コストはユーザーあたり月1回程度）。
+- 配送 claim: 配送記録テーブル `reminder_deliveries`（migration 0003）の主キーは (reminder_id, scheduled_at=remind_at)。送信前に claim（INSERT、競合時は鮮度条件つき UPDATE で奪取）できたプロセスだけが送信する。Alarm の再入・自動リトライ・相乗りとの競合でも二重送信しない。
+- 再試行: 一時的失敗（ネットワーク・429・5xx）は status='retry' とし、バックオフ 60s→5m→15m→1h→4h、最大5試行。次回 wake 時刻の算出には retry の next_retry_at と、claim 後10分以上放置された 'sending'（クラッシュ想定）も含める。購読失効（404/410）は購読を削除し再試行しない。全試行失敗は status='failed' で確定し、リマインダーは sent_at を打って滞留させない（配送記録に失敗が残る）。
+- ガード: 1回の alarm 実行で処理するリマインダーは最大50件（残りは2秒後の alarm で継続）。再スケジュール時に現在値と同じ時刻なら setAlarm を呼ばない（行書き込み節約）。
+- 相乗り配送の扱い: claim を共有するため併用しても二重送信は起きない。相乗りの対象は「scheduler_state が無い、または26時間以上古いユーザー」（＝Alarm 管理外）に限定し、Alarm が正、相乗りはフォールバックとする。
+- 障害復旧: reconcile（/api/me）と全変更経路の再スケジュールで、Alarm 消失・DO 状態喪失から自動で張り直す。アカウント削除時は DO の `destroy()`（deleteAlarm + deleteAll）で残置しない。
+
 ## 11. 既知の制約・未検証事項
 
 - Workers AI の実呼び出しはローカルでは未検証（AIバインディングは wrangler dev でリモート接続が必要）。本番デプロイ後にメインが実機検証する前提。ローカルではフォールバック経路とAI無し構成のE2Eスモークで代替確認済み。

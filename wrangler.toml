@@ -25,6 +25,17 @@ migrations_dir = "migrations"
 [ai]
 binding = "AI"
 
+# Per-user reminder scheduler (SQLite-backed Durable Object, Alarms).
+# scripts/deploy.py carries the equivalent binding + migration in the
+# upload metadata; keep both in sync.
+[[durable_objects.bindings]]
+name = "REMINDER_SCHEDULER"
+class_name = "ReminderScheduler"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["ReminderScheduler"]
+
 # Secrets (never commit values):
 #   wrangler secret put GOOGLE_CLIENT_ID
 #   wrangler secret put GOOGLE_CLIENT_SECRET

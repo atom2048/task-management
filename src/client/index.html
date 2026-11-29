@@ -18,15 +18,17 @@
     <link rel="stylesheet" href="./styles.css" />
   </head>
   <body>
-    <div id="offline-banner" class="offline-banner" hidden>
-      <span data-i18n="pwa.offlineBanner"></span>
-    </div>
     <div id="local-banner" class="local-banner" hidden>
       <span data-i18n="chat.localMode"></span>
       <a href="/auth/google" class="banner-link" data-i18n="header.signIn"></a>
     </div>
 
     <div id="app-view" class="app">
+      <!-- In-flow (F4): pushes the header down instead of overlaying
+           it, so theme/language controls stay reachable. -->
+      <div id="offline-banner" class="offline-banner" hidden>
+        <span data-i18n="pwa.offlineBanner"></span>
+      </div>
       <header class="glass header">
         <div class="header-title">
           <span class="logo small" aria-hidden="true">✓</span>

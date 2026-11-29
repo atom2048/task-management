@@ -10,7 +10,14 @@
 // date is computed from the *scheduled* due date (not the completion
 // time), so a task completed late does not drift its own schedule.
 
-import { addDays, weekdayOf, type LocalDate } from "./datetime";
+import {
+  addDays,
+  localToUtcIso,
+  utcIsoToLocal,
+  weekdayOf,
+  type LocalDate,
+} from "./datetime";
+import type { Task } from "./types";
 
 export interface RecurrenceRule {
   freq: "daily" | "weekly" | "monthly" | "yearly";
@@ -86,4 +93,35 @@ export function nextOccurrence(rule: RecurrenceRule, from: LocalDate): LocalDate
     case "yearly":
       return addMonths(from, rule.interval * 12);
   }
+}
+
+/**
+ * Compute the next occurrence's scheduling fields for a recurring
+ * task being completed, mirroring the server's spawn semantics: the
+ * next due date comes from the *scheduled* due date (no drift), the
+ * wall-clock time is kept, the reminder keeps its offset from the due
+ * instant, and the series id is the first instance's id. Returns null
+ * when the task is not a completable recurring instance. The caller
+ * creates the new task and clears the completed one's rule (which is
+ * what makes the spawn idempotent).
+ */
+export function buildNextOccurrence(
+  task: Task,
+  timeZone: string,
+): { dueAt: string; remindAt: string | null; seriesId: string } | null {
+  const rule = parseRecurrence(task.recurrence);
+  if (!rule || !task.dueAt) return null;
+  const local = utcIsoToLocal(task.dueAt, timeZone);
+  const [datePart, timePart] = local.split("T") as [string, string];
+  const [y, mo, d] = datePart.split("-").map(Number) as [number, number, number];
+  const next = nextOccurrence(rule, { year: y, month: mo, day: d });
+  const pad = (n: number) => String(n).padStart(2, "0");
+  const nextLocal = `${next.year}-${pad(next.month)}-${pad(next.day)}T${timePart}`;
+  const dueAt = localToUtcIso(nextLocal, timeZone);
+  let remindAt: string | null = null;
+  if (task.remindAt) {
+    const delta = new Date(task.dueAt).getTime() - new Date(task.remindAt).getTime();
+    remindAt = new Date(new Date(dueAt).getTime() - delta).toISOString();
+  }
+  return { dueAt, remindAt, seriesId: task.seriesId ?? task.id };
 }

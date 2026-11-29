@@ -79,10 +79,11 @@ textarea {
 /* ------------------------------------------------------------- offline */
 
 .offline-banner {
-  position: fixed;
-  inset-inline: 12px;
-  top: calc(env(safe-area-inset-top, 0px) + 8px);
-  z-index: 60;
+  /* In-flow (F4): part of the app column, above the header. The old
+     fixed positioning floated it over the header and made the theme
+     button and language selector unreachable. */
+  flex: none;
+  margin: calc(env(safe-area-inset-top, 0px) + 8px) 12px 0;
   padding: 8px 14px;
   border-radius: 999px;
   background: rgba(17, 19, 24, 0.85);

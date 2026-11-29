@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { fallbackIntent, validatePlan } from "../src/shared/intent";
-import { resolveTargets } from "../src/worker/targets";
+import { resolveTargets } from "../src/shared/targets";
 import type { Task } from "../src/shared/types";
 
 describe("validatePlan", () => {

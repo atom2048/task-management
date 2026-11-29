@@ -10,6 +10,7 @@
 // results are merged into the store like any other change.
 
 import type { Tag, Task } from "../shared/types";
+import { buildNextOccurrence } from "../shared/recurrence";
 
 export const LOCAL_USER = "local";
 
@@ -33,7 +34,7 @@ interface OpResult {
 // ------------------------------------------------------------- IndexedDB
 
 const DB_NAME = "tm-db";
-const DB_VERSION = 1;
+const DB_VERSION = 2;
 
 function openDb(): Promise<IDBDatabase> {
   return new Promise((resolve, reject) => {
@@ -44,6 +45,9 @@ function openDb(): Promise<IDBDatabase> {
       if (!db.objectStoreNames.contains("tags")) db.createObjectStore("tags", { keyPath: "id" });
       if (!db.objectStoreNames.contains("ops")) db.createObjectStore("ops", { keyPath: "key" });
       if (!db.objectStoreNames.contains("meta")) db.createObjectStore("meta", { keyPath: "key" });
+      // v2: persisted chat history (F5) so a reload — or a hung first
+      // send — never loses the conversation, in local mode too.
+      if (!db.objectStoreNames.contains("chat")) db.createObjectStore("chat", { keyPath: "id" });
     };
     req.onsuccess = () => resolve(req.result);
     req.onerror = () => reject(req.error);
@@ -88,15 +92,35 @@ async function setMeta(key: string, value: string): Promise<void> {
 
 let signedIn = false;
 let syncing = false;
+/**
+ * True when the last sync attempt left ops undelivered (F4). Local
+ * (logged-out) ops are NOT "stuck": they are local-only by design and
+ * drain at sign-in, so they must never light the offline banner.
+ */
+let syncStuck = false;
 let onChange: (() => void) | null = null;
-let onSyncState: ((pending: number) => void) | null = null;
+let onSyncState: ((pending: number, stuck: boolean) => void) | null = null;
 
 export function configureStore(opts: {
   onChange: () => void;
-  onSyncState?: (pending: number) => void;
+  onSyncState?: (pending: number, stuck: boolean) => void;
 }): void {
   onChange = opts.onChange;
   onSyncState = opts.onSyncState ?? null;
+}
+
+/**
+ * Offline-banner predicate (F4): show only when the device is
+ * actually offline, or when a signed-in sync backlog failed to drain.
+ * Pending local-mode ops alone never show it.
+ */
+export function bannerVisible(
+  onLine: boolean,
+  isSignedInNow: boolean,
+  pending: number,
+  stuck: boolean,
+): boolean {
+  return !onLine || (isSignedInNow && stuck && pending > 0);
 }
 
 export function setSignedIn(v: boolean): void {
@@ -109,7 +133,7 @@ export function isSignedIn(): boolean {
 
 function emit(): void {
   onChange?.();
-  void pendingCount().then((n) => onSyncState?.(n));
+  void pendingCount().then((n) => onSyncState?.(n, syncStuck));
 }
 
 export async function allTasks(): Promise<Task[]> {
@@ -171,9 +195,38 @@ export async function updateTaskLocal(id: string, patch: Partial<Task>): Promise
   const existing = await idb.get<Task>("tasks", id);
   if (!existing) return null;
   pushUndo({ kind: "update", task: existing });
-  const next: Task = { ...existing, ...patch, id, updatedAt: stamp() };
+  let next: Task = { ...existing, ...patch, id, updatedAt: stamp() };
+  // F3: completing a recurring task spawns its next occurrence, with
+  // the server's semantics (next due from the scheduled date, rule
+  // moves to the new instance). Spawn locally ONLY for never-synced
+  // local tasks: for account tasks the server's updateTask spawns on
+  // the sync upsert's done-transition and the pull delivers it, so a
+  // local spawn would double-create. Local spawns are ordinary local
+  // tasks, so they ride the sync queue like any other mutation.
+  const spawn =
+    !existing.done && next.done && !next.deletedAt && existing.userId === LOCAL_USER
+      ? buildNextOccurrence(existing, Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC")
+      : null;
+  if (spawn) next = { ...next, recurrence: null };
   await recordLocal(next);
   await enqueue({ key: crypto.randomUUID(), type: "task.upsert", task: next, updatedAt: next.updatedAt });
+  if (spawn) {
+    await createTaskLocal({
+      title: existing.title,
+      notes: existing.notes,
+      dueAt: spawn.dueAt,
+      dueHasTime: existing.dueHasTime,
+      priority: existing.priority,
+      category: existing.category,
+      done: false,
+      source: existing.source,
+      parentId: existing.parentId,
+      recurrence: existing.recurrence,
+      seriesId: spawn.seriesId,
+      tagIds: [...existing.tagIds],
+      remindAt: spawn.remindAt,
+    });
+  }
   void syncNow();
   return next;
 }
@@ -218,6 +271,62 @@ export async function deleteTagLocal(id: string): Promise<void> {
 export async function ingestServerTasks(tasks: Task[]): Promise<void> {
   for (const t of tasks) await idb.put("tasks", t);
   emit();
+}
+
+// ------------------------------------------------------------ chat log
+// Chat history persisted in IndexedDB (F5). The user's message is
+// saved BEFORE any async processing, so a hung request or a reload
+// can never lose it; assistant replies are saved when rendered. In
+// signed-in mode the server history stays canonical and this log is
+// the instant/offline copy; in local mode it is the only history.
+
+export interface StoredChatMessage {
+  id: string;
+  role: "user" | "assistant";
+  content: string;
+  createdAt: string;
+  /** Monotonic save order (same-millisecond saves must not shuffle). */
+  seq: number;
+}
+
+let chatSaveChain: Promise<unknown> = Promise.resolve();
+
+export function saveChatMessage(
+  role: "user" | "assistant",
+  content: string,
+): Promise<StoredChatMessage> {
+  // Serialize saves so the sequence counter cannot interleave.
+  const run = async (): Promise<StoredChatMessage> => {
+    const seq = Number((await getMeta("chatSeq")) ?? "0") + 1;
+    await setMeta("chatSeq", String(seq));
+    const message: StoredChatMessage = {
+      id: crypto.randomUUID(),
+      role,
+      content,
+      createdAt: stamp(),
+      seq,
+    };
+    await idb.put("chat", message);
+    return message;
+  };
+  const result = chatSaveChain.then(run, run);
+  chatSaveChain = result.catch(() => undefined);
+  return result;
+}
+
+export async function loadChatMessages(): Promise<StoredChatMessage[]> {
+  const all = await idb.getAll<StoredChatMessage>("chat");
+  return all.sort((a, b) => {
+    const bySeq = (a.seq ?? 0) - (b.seq ?? 0);
+    if (bySeq !== 0) return bySeq;
+    return a.createdAt === b.createdAt
+      ? a.id < b.id
+        ? -1
+        : 1
+      : a.createdAt < b.createdAt
+        ? -1
+        : 1;
+  });
 }
 
 // ------------------------------------------------------------------- undo
@@ -313,6 +422,10 @@ export async function syncNow(): Promise<void> {
       for (const tag of pull.tags) await idb.put("tags", tag);
       await setMeta("lastSyncAt", pull.serverTime);
     }
+    // F4: a sync attempt that leaves ops behind means the backlog is
+    // stuck (server unreachable / failing); a drained queue clears
+    // the flag so the banner hides as soon as sync succeeds.
+    syncStuck = (await pendingCount()) > 0;
     emit();
   } finally {
     syncing = false;
@@ -359,6 +472,8 @@ export async function clearAllLocal(): Promise<void> {
   await idb.clear("tags");
   await idb.clear("ops");
   await idb.clear("meta");
+  await idb.clear("chat");
+  syncStuck = false;
   emit();
 }
 

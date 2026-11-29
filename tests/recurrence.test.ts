@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
-import { nextOccurrence, parseRecurrence } from "../src/shared/recurrence";
+import { buildNextOccurrence, nextOccurrence, parseRecurrence } from "../src/shared/recurrence";
+import type { Task } from "../src/shared/types";
 
 describe("parseRecurrence", () => {
   it("accepts valid rules and clamps interval", () => {
@@ -58,5 +59,41 @@ describe("nextOccurrence", () => {
     expect(nextOccurrence({ freq: "yearly", interval: 1 }, { year: 2028, month: 2, day: 29 })).toEqual({
       year: 2029, month: 2, day: 28,
     });
+  });
+});
+
+describe("buildNextOccurrence (F3 spawn fields)", () => {
+  const base: Task = {
+    id: "first-1",
+    userId: "local",
+    title: "Weekly report",
+    notes: null,
+    dueAt: "2026-11-30T09:00:00.000Z",
+    dueHasTime: true,
+    priority: "none",
+    category: "other",
+    done: false,
+    source: "manual",
+    parentId: null,
+    recurrence: { freq: "weekly", interval: 1 },
+    seriesId: null,
+    tagIds: [],
+    remindAt: "2026-11-30T08:00:00.000Z",
+    deletedAt: null,
+    createdAt: "2026-11-23T00:00:00.000Z",
+    updatedAt: "2026-11-23T00:00:00.000Z",
+  };
+
+  it("computes the next due from the scheduled date and shifts the reminder by the same offset", () => {
+    const out = buildNextOccurrence(base, "UTC");
+    expect(out?.dueAt).toBe("2026-12-07T09:00:00.000Z");
+    expect(out?.remindAt).toBe("2026-12-07T08:00:00.000Z");
+    expect(out?.seriesId).toBe("first-1");
+  });
+
+  it("keeps an existing series id and returns null without a rule or due date", () => {
+    expect(buildNextOccurrence({ ...base, seriesId: "series-9" }, "UTC")?.seriesId).toBe("series-9");
+    expect(buildNextOccurrence({ ...base, recurrence: null }, "UTC")).toBeNull();
+    expect(buildNextOccurrence({ ...base, dueAt: null }, "UTC")).toBeNull();
   });
 });

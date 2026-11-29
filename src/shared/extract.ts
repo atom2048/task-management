@@ -126,6 +126,10 @@ interface ParsedDue {
   local: string;
   /** The matched source text, removed from the title. */
   matched: string;
+  /** Extra source fragments that belong to the same date phrase but
+   * are not contiguous with `matched` (e.g. 来週 next to 月曜); also
+   * removed from the title. */
+  strip?: string[];
   /** True only when the text named an explicit time of day. */
   hasTime: boolean;
 }
@@ -240,7 +244,7 @@ export function parseDue(text: string, now: Date, timeZone: string): ParsedDue |
   // Note: JS \b is ASCII-based, so a trailing \b after "amanhã" never
   // matches (ã is not in \w). Use a Unicode-letter lookahead instead.
   const tomorrowI18n =
-    /\b(mañana|demain|morgen|amanhã|besok)(?![\p{L}])|내일|明天|明日|あした|غدًا|غدا/iu.exec(text);
+    /\b(mañana|demain|morgen|amanhã|besok)(?![\p{L}])|내일|明天|明日|あした|غد[\u064B-\u0652]?ا[\u064B-\u0652]?/iu.exec(text);
   if (tomorrowI18n && !/\btomorrow\b/.test(lower)) {
     return {
       local: formatLocal(addDays(today, 1), hour, minute),
@@ -295,7 +299,11 @@ export function parseDue(text: string, now: Date, timeZone: string): ParsedDue |
   if (jaWeekday) {
     const target = WEEKDAYS_JA[jaWeekday[2] ?? ""] ?? 0;
     const d = nextWeekday(today, target, Boolean(jaWeekday[1]) || Boolean(nextWk));
-    return { local: formatLocal(d, hour, minute), matched: jaWeekday[0], hasTime: time !== null };
+    // 来週 may sit apart from the weekday (来週の月曜): it is part of
+    // the same date phrase, so strip it from the title as well.
+    const strip =
+      nextWk && !jaWeekday[1] && !jaWeekday[0].includes(nextWk[0]) ? [nextWk[0]] : undefined;
+    return { local: formatLocal(d, hour, minute), matched: jaWeekday[0], strip, hasTime: time !== null };
   }
   // Weekday names in the remaining locales. Group 1 (or the trailing
   // group for Indonesian) marks the "next week" reading where the
@@ -403,22 +411,61 @@ export function splitSegments(message: string): string[] {
     .filter((s) => s.length > 0);
 }
 
+/**
+ * Remove one date/time fragment (first occurrence) from a title,
+ * together with a Japanese particle glued directly to it (明日の,
+ * 15時に, 月曜までに …). Removing the bare fragment used to leave
+ * those particles behind as title residue ("の に歯医者").
+ */
+function stripFragment(title: string, fragment: string): string {
+  if (!fragment) return title;
+  const esc = fragment.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  // Case-insensitive: parseDue matches some fragments against the
+  // lowercased text ("friday") while the title keeps its case.
+  return title.replace(new RegExp(`${esc}(?:までに|まで|の|に|へ|から)?`, "i"), " ");
+}
+
+/**
+ * Final title polish after fragment removal: drop edge punctuation,
+ * orphaned Arabic diacritics (a tanwin left behind when its word was
+ * removed), and dangling English prepositions that used to attach to
+ * the removed date ("Submit the report by Friday" -> the "by" goes
+ * with the date, not the title).
+ */
+export function polishTitle(raw: string): string {
+  let s = raw.replace(/\s+/g, " ").trim();
+  let prev = "";
+  while (s !== prev) {
+    prev = s;
+    s = s
+      .replace(/^[\s,、。，.:：;；・]+/, "")
+      .replace(/[\s,、。，.:：;；・]+$/, "")
+      .replace(/^[\u064B-\u0652\u0670]+/, "")
+      .replace(/^(by|at|on|before|until|due)\s+/i, "")
+      .replace(/\s+(by|at|on|before|until|due)$/i, "")
+      .trim();
+  }
+  return s;
+}
+
 export function fallbackExtract(message: string, now: Date, timeZone: string): TaskDraft[] {
   const segments = splitSegments(message);
   const drafts: TaskDraft[] = [];
   for (const seg of segments) {
     const due = parseDue(seg, now, timeZone);
     let title = seg;
-    if (due) title = title.replace(due.matched, " ");
+    if (due) {
+      title = stripFragment(title, due.matched);
+      for (const extra of due.strip ?? []) title = stripFragment(title, extra);
+    }
     const time = parseTime(seg);
-    if (time && due) title = title.replace(time.matched, " ");
+    if (time && due) title = stripFragment(title, time.matched);
     for (const p of PRIORITY_PATTERNS) title = title.replace(p.re, " ");
-    title = title
-      .replace(/^(please|remind me to|remember to|todo:?|task:?)\s+/i, "")
-      .replace(/^(タスク|やること)[:：]?\s*/, "")
-      .replace(/\s+/g, " ")
-      .trim()
-      .replace(/[。、]$/, "");
+    title = polishTitle(
+      title
+        .replace(/^(please|remind me to|remember to|todo:?|task:?)\s+/i, "")
+        .replace(/^(タスク|やること)[:：]?\s*/, ""),
+    );
     if (!title) continue;
     const priority =
       PRIORITY_PATTERNS.find((p) => p.re.test(seg))?.priority ?? "none";

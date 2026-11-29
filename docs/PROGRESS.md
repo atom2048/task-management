@@ -46,3 +46,30 @@
 - [x] .github/workflows（ci.yml / deploy.yml）作成＋ docs/ci/ に正本コピー。GitHub への配置は connector がワークフローを push できないため、親エージェントが Web UI で配置する
 - [x] /api/health（Stage E で実装、本番応答確認済み）、docs/RUNBOOK.md（ヘルスチェック、ログ、ロールバック実績手順、マイグレーション方針、cron 移行コマンド、秘密ローテーション）
 - [x] CI 用 API トークン作成済み: 名前 task-management-ci（id f33a9b3aeef4dacbea99dcd19d5523e1、Workers Scripts Write + D1 Write、このアカウントのみ）。値は保護ファイル経由で親エージェントへ引き継ぎ、GitHub シークレット登録後に削除する
+
+## Phase 4 — リマインダーのイベント駆動化（DO Alarms、2026-11-29 追加指令）
+
+- [x] Free 枠を公式ドキュメントで確認し DESIGN.md §12.8 に記録（DO リクエスト 100,000/日、行書き込み 100,000/日、Duration 13,000 GB-s/日、保存 5GB。Free で作れるのは SQLite-backed のみ。想定トラフィックの消費見積もりは枠の約1%）
+- [x] migration 0003（reminder_deliveries = 配送 claim/記録、scheduler_state = DO 簿記）
+- [x] 実装: src/worker/scheduler.ts（ユーザー単位 DO、保持するのは Alarm のみ）、src/worker/reminders-core.ts（wake 算出・claim・配送・再試行バックオフ 60s→5m→15m→1h→4h・最大5試行・404/410 は購読削除、alarm 同期、reconcile）。再スケジュール契機は /api/sync・/api/chat・/api/chat/confirm・/api/undo・/api/tasks 系・/api/push/subscribe の完了後と /api/me（1時間スロットル付き reconcile）。アカウント削除で DO を destroy
+- [x] 相乗り配送は claim 共有のまま「Alarm 管理外ユーザー（scheduler_state なし/26時間超）専用フォールバック」に限定（push.ts の runReminders をゲート化）
+- [x] テスト: 新規19件（claim 冪等性・奪取、再試行、410 剪定、上限到達、wake 算出、alarm 同期の再設定抑制・30日キャップ、DO アダプタ、相乗りゲート）。全体 142/142 通過、型チェック・ビルド・秘密スキャン clean
+- [x] ローカル Miniflare 実起動確認: AI バインディングを外した一時設定で wrangler dev を起動し、セッション付き /api/sync で25秒後のリマインダーを登録 → scheduler_state に next_alarm_at が記録され、API トラフィックなしで Alarm が発火し、予定時刻の143ms後に reminder_deliveries へ no_subscription（ローカルに VAPID/購読なしのため）として記録、reminders.sent_at も打たれた
+- [x] 本番: migration 0003 適用（4ステートメント全 ok）、デプロイ（2026-11-29 09:16 UTC、APP_VERSION 0d78a7a、DO namespace は初回マイグレーションで作成）、読み戻し検証（バインディング9件＝AI/APP_VERSION/ASSETS/DB/GOOGLE_CLIENT_ID/GOOGLE_CLIENT_SECRET/REMINDER_SCHEDULER/SESSION_SECRET/VAPID_PRIVATE_JWK、秘密4件も継承を確認）、スモーク（/api/health ok・/ 200・/privacy 200・/api/me 401・/auth/google 302 で正常）
+- [x] 本番計測（2026-11-29 09:31〜09:35 UTC）: 計測用ユーザー＋購読（受け口は webhook.site のスタンドイン endpoint、応答200）を用意し、実 API（/api/sync）で +120s/+240s/+360s のリマインダー3件を登録。アプリ側トラフィックなしで DO Alarm が発火し、reminder_deliveries に3件とも status=sent・attempts=1・push 応答 200 で記録。遅延（予定時刻→送信完了）は 0.673s / 0.663s / 0.723s（平均 0.686s、最大 0.723s）、成功率 3/3 = 100%。受け口側の受信ログでも VAPID Authorization ヘッダ付き POST 3件の到達を確認。計測後は DELETE /api/me で計測ユーザーを削除（DO destroy 含む）、残存0件を確認。これはサーバー側の送信証跡であり、実機での受信確認は未実施（親と本人が別途実施）
+
+デプロイ順序の判断（Alarms と F1〜F7 の同日実施について）: Alarms を先に単独で本番反映し計測まで済ませてから、F1〜F7 を次のデプロイで入れる。理由は、Alarms は配送経路そのものの変更であり、本番での切り分け（障害時にどちらの変更が原因か）を可能にするため。F1〜F7 はクライアント側に閉じており、Alarms の計測を妨げない。
+
+計測時の知見: VM の python urllib からのリクエストはゾーンの Bot チェックに 403 (error code: 1010) で遮断され Worker に到達しない（curl は通過）。計測ドライバはブラウザ相当の User-Agent を付けること。また秘密 PUT はその都度新バージョン＋新デプロイ（100%）を自動生成する（バインディング構成は同一に保たれることを v16/v20 で比較確認済み）。
+
+## Phase 4.1 — 本番 E2E で見つかったクライアント不具合 F1〜F7 の修正（2026-11-29）
+
+- [x] F1 タイトル整形: 共有フォールバック抽出器（src/shared/extract.ts）のタイトル整形を修正。原因は、除去した日付フラグメントに付着した助詞（明日の・15時に・月曜までに）が残存したこと、英語では曜日フラグメントが小文字化されたテキストに対してマッチするため大文字の "Friday" が除去できず "by" も残ったこと、アラビア語のタンウィンは ا の前後に付く2表記があり片方しかマッチしなかったこと。フラグメント除去時に助詞ごと取り除き、大文字小文字を区別せず、タンウィン両表記に対応し、端の前置詞・孤立した発音記号を polish で除去。E2E の4例をそのままテストに固定
+- [x] F2 ローカル重複検出: 重複ルール（正規化タイトル＋期限日の一致、未完了タスク対象）を src/shared/dedupe.ts に共有化し、サーバーの executeCreate も同じ関数に載せ替え。ローカル作成でも同じ基準で弾き、srv.duplicatesSkipped の多言語文で通知
+- [x] F3 ローカル繰り返し: 完了時に次回を生成する純粋関数 buildNextOccurrence を shared/recurrence.ts に追加し、store.updateTaskLocal が「未同期のローカルタスク」に限って生成（アカウントのタスクは sync の updateTask 遷移でサーバーが生成するため、二重生成を避ける切り分け）。生成タスクは通常のローカルタスクとして同期キューに載る
+- [x] F4 オフラインバナー: 原因は2つ。(1) バナーが position: fixed でヘッダー上に重なり、テーマボタンと言語セレクタを覆っていた。(2) 表示条件が「未送信 ops 数 > 0」で、ローカルモードでは ops が原理上排出されず（未ログイン時は sync しない）、オンラインでもバナーが張り付いた。バナーをアプリ列内の in-flow 配置（ヘッダーの上、重ならない）に変更し、表示条件を「オフライン時、またはログイン済みで同期バックログが滞留した時のみ」に変更（store.bannerVisible）。online イベントと同期成功（キュー排出）で速やかに消える
+- [x] F5 初回送信ハングと消失: 原因は /api/chat にタイムアウトがなくコールドスタート時に長時間無応答になり得たことと、チャット履歴が DOM のみに存在し再読み込みで消えたこと。ユーザーメッセージを非同期処理の前に IndexedDB へ永続化（DB v2 に chat ストア追加、同一ミリ秒の順序保証に単調 seq を付与）、/api/chat に30秒タイムアウトを付け、失敗・タイムアウト時はローカルエンジンが必ず返信を描画する。ローカルモードでも履歴が永続化され、起動時に復元される（ログイン時はサーバー履歴が正本で、空のときだけローカルログを保持）
+- [x] F6 ローカル会話操作: src/client/localchat.ts にサーバー実行器と同じ規則のローカル実行器を実装（fallbackIntent・resolveTargets・partitionDrafts を共有）。対象が一意な完了・延期は即時実行、削除と曖昧な対象（スコア差が小さい・4件超）は確認バブル経由、一括削除は scope 指定＋確認、アジェンダ・優先順位提案・検索・Undo にも応答する。曖昧な場合はタスク化せず確認を出す
+- [x] F7 タグフィルタ意味論: 一覧の組み立てを src/client/taskview.ts に統一。サブタスクは親の下にのみ表示され、かつ自身が有効なフィルタ（タグ・検索・状態）を通過した場合だけ表示される。従来は子が無条件に付随表示され、タグなしサブタスクがタグ絞り込み結果に混入していた。フィルタに一致する子がいる親は、親自身が一致しなくても子への到達可能性のため表示する
+- [x] テスト: 全体 176/176 通過（従来142＋新規34: F1 固定ケース4、dedupe 4、localchat 12、taskview 5、store 7＝F3 spawn・F4 predicate・F5 永続化、recurrence builder 2）。targets.ts は worker から shared へ移動しクライアントと共有
+- [x] 本番デプロイ（2026-11-29 09:36 UTC、APP_VERSION 19bf1fe）: DO namespace は既存のためマイグレーション再実行なし、読み戻しでバインディング9件と DO namespace の存在を確認、スモーク全正常（/api/health ok・/ 200・/api/me 401・/privacy・/terms 200、新クライアントバンドル配信を確認）

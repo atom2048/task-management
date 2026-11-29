@@ -33,7 +33,7 @@ function splitStatements(sql: string): string[] {
 export function createFakeD1(): FakeD1 {
   const db = new DatabaseSync(":memory:");
   db.exec("PRAGMA foreign_keys = ON");
-  for (const file of ["0001_init.sql", "0002_expansion.sql"]) {
+  for (const file of ["0001_init.sql", "0002_expansion.sql", "0003_reminder_deliveries.sql"]) {
     const sql = readFileSync(join(process.cwd(), "migrations", file), "utf-8");
     for (const stmt of splitStatements(sql)) db.exec(stmt);
   }
@@ -47,8 +47,8 @@ export function createFakeD1(): FakeD1 {
         return stmt;
       },
       async run() {
-        db.prepare(sql).run(...(stmt.params as never[]));
-        return { success: true, meta: {} };
+        const info = db.prepare(sql).run(...(stmt.params as never[]));
+        return { success: true, meta: { changes: Number(info.changes) } };
       },
       async all<T>() {
         const rows = db.prepare(sql).all(...(stmt.params as never[])) as T[];

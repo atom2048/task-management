@@ -2,10 +2,23 @@
 
 import type { AiBindingLike } from "./ai";
 
+/** Structural view of the ReminderScheduler stub (RPC surface). */
+export interface SchedulerStubLike {
+  reschedule(): Promise<void>;
+  destroy(): Promise<void>;
+}
+
+/** Structural view of the ReminderScheduler DO namespace binding. */
+export interface SchedulerNamespaceLike {
+  idFromName(name: string): unknown;
+  get(id: unknown): SchedulerStubLike;
+}
+
 export interface Env {
   DB: D1Database;
   AI?: AiBindingLike;
   ASSETS: Fetcher;
+  REMINDER_SCHEDULER?: SchedulerNamespaceLike;
   GOOGLE_CLIENT_ID: string;
   GOOGLE_CLIENT_SECRET: string;
   SESSION_SECRET: string;

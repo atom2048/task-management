@@ -28,7 +28,8 @@ import {
   softDeleteTask,
   updateTask,
 } from "./tasks";
-import { resolveTargets, normalizeText } from "./targets";
+import { resolveTargets } from "../shared/targets";
+import { partitionDrafts } from "../shared/dedupe";
 import {
   bumpCounter,
   dayBucket,
@@ -170,26 +171,19 @@ function scopeTasks(ctx: Ctx, plan: ChatPlan): Task[] {
 }
 
 async function executeCreate(ctx: Ctx, plan: ChatPlan): Promise<AssistantReply> {
-  // Server-side dedupe: same normalized title + same due day (or both
-  // dateless) among open tasks counts as a duplicate.
-  const existing = ctx.allTasks.filter((t) => !t.done);
-  const seen = new Set(
-    existing.map(
-      (t) =>
-        `${normalizeText(t.title)}|${t.dueAt ? utcIsoToLocal(t.dueAt, ctx.timeZone).slice(0, 10) : ""}`,
-    ),
+  // Dedupe rule lives in shared/dedupe (the client's local mode
+  // applies the identical rule): same normalized title + same due day
+  // (or both dateless) among open tasks counts as a duplicate.
+  const { fresh, duplicates } = partitionDrafts(
+    ctx.allTasks.filter((t) => !t.done),
+    plan.tasks,
+    ctx.timeZone,
   );
   const groupId = newId();
   const created: Task[] = [];
-  let skipped = 0;
-  for (const draft of plan.tasks) {
+  const skipped = duplicates.length;
+  for (const draft of fresh) {
     const dueAt = draft.dueLocal ? localToUtcIso(draft.dueLocal, ctx.timeZone) : null;
-    const key = `${normalizeText(draft.title)}|${draft.dueLocal ? draft.dueLocal.slice(0, 10) : ""}`;
-    if (seen.has(key)) {
-      skipped++;
-      continue;
-    }
-    seen.add(key);
     created.push(
       await insertTask(
         ctx.env.DB,

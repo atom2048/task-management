@@ -17,9 +17,16 @@ import {
 } from "./i18n";
 import { msg } from "../shared/catalog";
 import { CATEGORIES, type Category, type Priority, type PublicUser, type Tag, type Task } from "../shared/types";
-import { fallbackExtract } from "../shared/extract";
 import { localToUtcIso, utcIsoToLocal } from "../shared/datetime";
 import type { RecurrenceRule } from "../shared/recurrence";
+import {
+  describeEffect,
+  draftToTaskInput,
+  planLocalChat,
+  postponedDueIso,
+  type LocalEffect,
+} from "./localchat";
+import { assembleVisible } from "./taskview";
 import * as store from "./store";
 
 const $ = <T extends HTMLElement>(sel: string) => document.querySelector(sel) as T;
@@ -35,17 +42,29 @@ class ApiError extends Error {
   }
 }
 
-async function api<T>(method: string, path: string, body?: unknown): Promise<T> {
+async function api<T>(
+  method: string,
+  path: string,
+  body?: unknown,
+  timeoutMs?: number,
+): Promise<T> {
   let res: Response;
+  const ctl = timeoutMs ? new AbortController() : null;
+  const timer = ctl ? window.setTimeout(() => ctl.abort(), timeoutMs) : 0;
   try {
     res = await fetch(path, {
       method,
       headers: body !== undefined ? { "Content-Type": "application/json" } : {},
       body: body !== undefined ? JSON.stringify(body) : undefined,
       credentials: "same-origin",
+      signal: ctl?.signal,
     });
   } catch {
+    // Network failure OR our own timeout abort: both surface as
+    // OfflineError so callers fall back instead of hanging (F5).
     throw new OfflineError("network");
+  } finally {
+    if (timer) window.clearTimeout(timer);
   }
   if (!res.ok) {
     const data = (await res.json().catch(() => ({}))) as { error?: string };
@@ -151,9 +170,21 @@ function dueLabel(task: Task): { text: string; cls: string } | null {
   return { text: time ? `${date} · ${time}` : date, cls: "" };
 }
 
-function updateBanners(pending = 0): void {
+let pendingOps = 0;
+let syncStuck = false;
+
+function updateBanners(): void {
+  // F4: the banner is in-flow (never overlays the header) and its
+  // visibility is the store's predicate — offline, or a signed-in
+  // sync backlog that failed to drain. It hides on the online event
+  // and as soon as a sync drains the queue.
   const offline = $("#offline-banner");
-  offline.hidden = navigator.onLine && pending === 0;
+  offline.hidden = !store.bannerVisible(
+    navigator.onLine,
+    store.isSignedIn(),
+    pendingOps,
+    syncStuck,
+  );
   $("#local-banner").hidden = store.isSignedIn();
 }
 
@@ -169,11 +200,16 @@ interface ChatResponse {
   notice?: string | null;
 }
 
+interface BubblePending {
+  text: string;
+  onConfirm: (ok: boolean) => void;
+}
+
 function addBubble(
   role: "user" | "assistant",
   content: string,
   chips: string[] = [],
-  pending?: { id: string; text: string } | null,
+  pending?: BubblePending | null,
 ): void {
   const list = $("#chat-list");
   $("#chat-empty").style.display = "none";
@@ -201,14 +237,14 @@ function addBubble(
     yes.textContent = t("chat.confirm");
     yes.addEventListener("click", () => {
       row.remove();
-      void confirmPending(pending.id, true);
+      pending.onConfirm(true);
     });
     const no = document.createElement("button");
     no.className = "ghost-btn small";
     no.textContent = t("task.cancel");
     no.addEventListener("click", () => {
       row.remove();
-      void confirmPending(pending.id, false);
+      pending.onConfirm(false);
     });
     row.appendChild(yes);
     row.appendChild(no);
@@ -221,7 +257,9 @@ function addBubble(
 async function confirmPending(id: string, ok: boolean): Promise<void> {
   try {
     const res = await api<ChatResponse>("POST", "/api/chat/confirm", { id, ok });
-    addBubble("assistant", renderReply(res), res.tasks.map((x) => x.title));
+    const text = renderReply(res);
+    addBubble("assistant", text, res.tasks.map((x) => x.title));
+    await store.saveChatMessage("assistant", text);
     if (res.tasks.length > 0) await store.ingestServerTasks(res.tasks);
     void store.syncNow();
   } catch {
@@ -251,10 +289,12 @@ async function loadChat(): Promise<void> {
       i18nParams: Record<string, string | number> | null;
     }>;
   }>("GET", "/api/chat");
-  $("#chat-list").innerHTML = "";
   if (messages.length === 0) {
-    $("#chat-empty").style.display = "";
+    // Server has no history (yet): keep the locally persisted log on
+    // screen instead of wiping it (F5).
+    return;
   }
+  $("#chat-list").innerHTML = "";
   for (const m of messages) {
     const text = m.i18nKey
       ? msg(getLocale(), m.i18nKey, m.i18nParams ?? {})
@@ -263,42 +303,85 @@ async function loadChat(): Promise<void> {
   }
 }
 
+/** Apply local-chat effects through the store. Returns the undo result. */
+async function applyLocalEffects(effects: LocalEffect[]): Promise<boolean> {
+  let undone = false;
+  for (const effect of effects) {
+    switch (effect.kind) {
+      case "create":
+        for (const draft of effect.drafts) {
+          await store.createTaskLocal(draftToTaskInput(draft, tz));
+        }
+        break;
+      case "complete":
+        for (const id of effect.taskIds) await store.updateTaskLocal(id, { done: true });
+        break;
+      case "delete":
+        for (const id of effect.taskIds) await store.deleteTaskLocal(id);
+        break;
+      case "postpone":
+        for (const id of effect.taskIds) {
+          await store.updateTaskLocal(id, {
+            dueAt: postponedDueIso(effect, tz),
+            dueHasTime: effect.dueHasTime,
+          });
+        }
+        break;
+      case "undo":
+        undone = await store.undoLocal();
+        break;
+    }
+  }
+  return undone;
+}
+
+/**
+ * The local chat engine: used in logged-out mode, and as the
+ * guaranteed-reply fallback when the server chat is unreachable or
+ * times out (F5/F6). Handles intents, duplicates and confirmations
+ * with the same rules as the server.
+ */
+async function runLocalChat(message: string, note?: string): Promise<void> {
+  const tasksNow = await store.allTasks();
+  const res = planLocalChat(message, tasksNow, getLocale(), tz, new Date());
+  const undone = await applyLocalEffects(res.effects);
+  let text = res.text;
+  if (res.undo) {
+    text = msg(getLocale(), undone ? "srv.undone" : "srv.nothingToUndo");
+  }
+  if (note) text = text ? `${text}\n${note}` : note;
+  const pending: BubblePending | null = res.pending
+    ? {
+        text: res.pending.text,
+        onConfirm: (ok) => {
+          void (async () => {
+            if (!ok) {
+              const cancelled = msg(getLocale(), "srv.actionCancelled");
+              addBubble("assistant", cancelled);
+              await store.saveChatMessage("assistant", cancelled);
+              return;
+            }
+            const effect = res.pending?.effect;
+            if (!effect) return;
+            await applyLocalEffects([effect]);
+            const doneText = describeEffect(effect, getLocale());
+            addBubble("assistant", doneText);
+            await store.saveChatMessage("assistant", doneText);
+          })();
+        },
+      }
+    : null;
+  addBubble("assistant", text, res.chips, pending);
+  await store.saveChatMessage("assistant", text);
+}
+
 async function sendChat(message: string): Promise<void> {
+  // F5: persist the user's message BEFORE any async processing, so a
+  // hung first send or a reload can never lose it.
+  await store.saveChatMessage("user", message);
   addBubble("user", message);
   if (!store.isSignedIn()) {
-    // Logged out: deterministic local extraction, persisted locally.
-    const drafts = fallbackExtract(message, new Date(), tz);
-    const created: Task[] = [];
-    for (const d of drafts) {
-      created.push(
-        await store.createTaskLocal({
-          title: d.title,
-          notes: d.notes ?? null,
-          dueAt: d.dueLocal ? localToUtcIso(d.dueLocal, tz) : null,
-          dueHasTime: d.dueHasTime ?? true,
-          priority: d.priority,
-          category: d.category,
-          done: false,
-          source: "chat",
-          parentId: null,
-          recurrence: null,
-          seriesId: null,
-          tagIds: [],
-        }),
-      );
-    }
-    if (created.length === 0) {
-      addBubble("assistant", t("chat.noTask"));
-    } else {
-      const titles = created.map((x) => x.title).join(", ");
-      addBubble(
-        "assistant",
-        created.length === 1
-          ? t("chat.addedOne", { titles })
-          : t("chat.addedMany", { count: created.length, titles }),
-        created.map((x) => x.title),
-      );
-    }
+    await runLocalChat(message);
     return;
   }
   const thinking = document.createElement("div");
@@ -307,46 +390,45 @@ async function sendChat(message: string): Promise<void> {
   $("#chat-list").appendChild(thinking);
   $("#chat-list").scrollTop = $("#chat-list").scrollHeight;
   try {
-    const res = await api<ChatResponse>("POST", "/api/chat", {
-      message,
-      timezone: tz,
-      locale: getLocale(),
-    });
+    // 30s cap: a cold-start hang must degrade to the local engine,
+    // never spin for minutes (F5).
+    const res = await api<ChatResponse>(
+      "POST",
+      "/api/chat",
+      { message, timezone: tz, locale: getLocale() },
+      30_000,
+    );
     thinking.remove();
-    addBubble("assistant", renderReply(res), res.tasks.map((x) => x.title), res.pending ?? null);
+    const text = renderReply(res);
+    addBubble(
+      "assistant",
+      text,
+      res.tasks.map((x) => x.title),
+      res.pending
+        ? {
+            text: res.pending.text,
+            onConfirm: (ok) => void confirmPending(res.pending?.id as string, ok),
+          }
+        : null,
+    );
+    await store.saveChatMessage("assistant", text);
     if (res.tasks.length > 0) await store.ingestServerTasks(res.tasks);
     void store.syncNow();
   } catch (e) {
     thinking.remove();
     if (e instanceof ApiError && e.status === 429) {
-      addBubble("assistant", t("error.rateLimited"));
+      const text = t("error.rateLimited");
+      addBubble("assistant", text);
+      await store.saveChatMessage("assistant", text);
     } else if (e instanceof OfflineError) {
-      addBubble("assistant", t("chat.queuedOffline"));
-      // Persist the intent locally as a plain task note via local extraction.
-      void sendChatLocalOnly(message);
+      // Offline or timed out: the local engine answers instead, so a
+      // reply is always rendered and the work is stored locally.
+      await runLocalChat(message, t("chat.aiUnavailable"));
     } else {
-      addBubble("assistant", t("common.error"));
+      const text = t("common.error");
+      addBubble("assistant", text);
+      await store.saveChatMessage("assistant", text);
     }
-  }
-}
-
-async function sendChatLocalOnly(message: string): Promise<void> {
-  const drafts = fallbackExtract(message, new Date(), tz);
-  for (const d of drafts) {
-    await store.createTaskLocal({
-      title: d.title,
-      notes: d.notes ?? null,
-      dueAt: d.dueLocal ? localToUtcIso(d.dueLocal, tz) : null,
-      dueHasTime: d.dueHasTime ?? true,
-      priority: d.priority,
-      category: d.category,
-      done: false,
-      source: "chat",
-      parentId: null,
-      recurrence: null,
-      seriesId: null,
-      tagIds: [],
-    });
   }
 }
 
@@ -363,29 +445,15 @@ function childrenOf(id: string): Task[] {
   return tasks.filter((x) => x.parentId === id);
 }
 
-function visibleTasks(): Task[] {
-  const today = todayLocal();
-  return tasks.filter((task) => {
-    if (task.parentId) return false; // subtasks render under their parent
-    if (searchQuery) {
-      const q = searchQuery.toLowerCase();
-      const hay = `${task.title} ${task.notes ?? ""} ${task.category}`.toLowerCase();
-      if (!hay.includes(q)) return false;
-    }
-    if (tagFilter && !task.tagIds.includes(tagFilter)) return false;
-    switch (filter) {
-      case "today":
-        return !task.done && task.dueAt !== null && localDateOf(task.dueAt) === today;
-      case "upcoming":
-        return !task.done && task.dueAt !== null && localDateOf(task.dueAt) > today;
-      case "overdue":
-        return !task.done && task.dueAt !== null && task.dueAt < new Date().toISOString();
-      case "done":
-        return task.done;
-      default:
-        return true;
-    }
-  });
+function viewCriteria() {
+  return {
+    filter,
+    tagFilter,
+    searchQuery,
+    todayLocal: todayLocal(),
+    nowIso: new Date().toISOString(),
+    localDateOf,
+  };
 }
 
 function sortTasks(list: Task[]): Task[] {
@@ -492,12 +560,17 @@ function attachSwipe(card: HTMLElement, task: Task): void {
 function renderTasks(): void {
   const list = $("#task-list");
   list.innerHTML = "";
-  const vis = sortTasks(visibleTasks());
-  $("#task-empty").hidden = vis.length > 0;
+  // F7: one assembly rule for parents and subtasks alike — a
+  // subtask renders only under its parent and only when it passes
+  // the active filters itself (see taskview.ts).
+  const groups = assembleVisible(tasks, viewCriteria());
+  const parents = sortTasks(groups.map((g) => g.task));
+  $("#task-empty").hidden = groups.length > 0;
   $("#task-empty").textContent = t(searchQuery ? "tasks.emptySearch" : "tasks.empty");
-  for (const task of vis) {
-    list.appendChild(taskCard(task));
-    for (const kid of sortTasks(childrenOf(task.id))) {
+  for (const parent of parents) {
+    list.appendChild(taskCard(parent));
+    const kids = groups.find((g) => g.task.id === parent.id)?.children ?? [];
+    for (const kid of sortTasks(kids)) {
       list.appendChild(taskCard(kid, 1));
     }
   }
@@ -931,11 +1004,21 @@ async function boot(): Promise<void> {
   appLang.addEventListener("change", onLang);
   settingsLang.addEventListener("change", onLang);
 
+  // F5: render the persisted chat log immediately — the conversation
+  // survives reloads in local mode too. Signed-in mode replaces this
+  // with the server history when it loads (loadChat).
+  const savedChat = await store.loadChatMessages().catch(() => []);
+  for (const m of savedChat) addBubble(m.role, m.content);
+
   store.configureStore({
     onChange: () => {
       if (booted) void refreshFromStore();
     },
-    onSyncState: (pending) => updateBanners(pending),
+    onSyncState: (pending, stuck) => {
+      pendingOps = pending;
+      syncStuck = stuck;
+      updateBanners();
+    },
   });
   await store.purgeOldTombstones();
   await refreshFromStore();

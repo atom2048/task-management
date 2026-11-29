@@ -110,7 +110,8 @@ def main():
         subprocess.run(["npm", "run", "build"], cwd=ROOT, check=True)
         subprocess.run(
             ["npx", "esbuild", "src/worker/index.ts", "--bundle", "--format=esm",
-             "--platform=neutral", f"--outfile={WORKER_BUNDLE}"],
+             "--platform=neutral", "--external:cloudflare:workers",
+             f"--outfile={WORKER_BUNDLE}"],
             cwd=ROOT, check=True,
         )
     module = open(WORKER_BUNDLE, "rb").read()
@@ -177,6 +178,11 @@ def main():
         {"name": "DB", "type": "d1", "id": DB_ID},
         {"name": "AI", "type": "ai"},
         {"name": "APP_VERSION", "type": "plain_text", "text": version},
+        {
+            "name": "REMINDER_SCHEDULER",
+            "type": "durable_object_namespace",
+            "class_name": "ReminderScheduler",
+        },
     ]
     meta = {
         "main_module": "worker.mjs",
@@ -192,6 +198,25 @@ def main():
         },
         "observability": {"enabled": True},
     }
+    # Durable Object class provisioning is a one-time migration. Only
+    # send it while the namespace does not exist yet; re-sending
+    # new_sqlite_classes for an existing class is an error, and the
+    # namespace (with its alarms) must survive every later deploy.
+    ns_status, ns_out = request(
+        "GET", f"/accounts/{ACCOUNT_ID}/workers/durable_objects/namespaces"
+    )
+    namespaces = ns_out.get("result") or []
+    have_class = any(
+        ns.get("class") == "ReminderScheduler" and ns.get("script") == SCRIPT
+        for ns in namespaces
+    )
+    print(f"DO namespaces: HTTP {ns_status}, ReminderScheduler present={have_class}")
+    if not have_class:
+        meta["migrations"] = {
+            "new_tag": "v1",
+            "steps": [{"new_sqlite_classes": ["ReminderScheduler"]}],
+        }
+        print("including DO migration (new_sqlite_classes: ReminderScheduler)")
     status, out = put_script(module, meta)
     print(f"deploy script: HTTP {status} success={out.get('success')}")
     if not out.get("success"):
@@ -208,11 +233,24 @@ def main():
         b.get("name")
         for b in ((s_out.get("result") or {}).get("bindings") or [])
     }
-    expected = {"ASSETS", "DB", "AI", "APP_VERSION", *SECRET_NAMES}
+    expected = {"ASSETS", "DB", "AI", "APP_VERSION", "REMINDER_SCHEDULER", *SECRET_NAMES}
     missing = expected - bound
     print(f"settings check: HTTP {s_status} bindings={sorted(bound)}")
     if missing:
         print(f"WARNING: missing bindings after deploy: {sorted(missing)}")
+    # The DO namespace must exist after the deploy (created by the
+    # migration above on first deploy, preserved afterwards).
+    ns_status, ns_out = request(
+        "GET", f"/accounts/{ACCOUNT_ID}/workers/durable_objects/namespaces"
+    )
+    namespaces = ns_out.get("result") or []
+    have_class = any(
+        ns.get("class") == "ReminderScheduler" and ns.get("script") == SCRIPT
+        for ns in namespaces
+    )
+    print(f"post-deploy DO namespace check: HTTP {ns_status} present={have_class}")
+    if not have_class:
+        print("WARNING: ReminderScheduler namespace missing after deploy")
     return 0
 
 

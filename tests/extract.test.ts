@@ -116,4 +116,36 @@ describe("fallbackExtract", () => {
     expect(drafts[0]?.dueLocal).toBeNull();
     expect(drafts[0]?.title).toBe("Water the plants");
   });
+
+  // F1 regression cases (production E2E, 2026-11-29): removing the
+  // date phrase must not leave particles / prepositions / diacritics
+  // behind in the title.
+  it("F1: strips 明日の and 15時に with their particles", () => {
+    const drafts = fallbackExtract("明日の15時に歯医者", NOW, TZ);
+    expect(drafts).toHaveLength(1);
+    expect(drafts[0]?.title).toBe("歯医者");
+    expect(drafts[0]?.dueLocal).toBe("2026-11-30T15:00");
+  });
+
+  it("F1: strips a trailing 'by <weekday>' and priority phrase (EN)", () => {
+    const drafts = fallbackExtract("Submit the report by Friday 3pm, high priority", NOW, TZ);
+    expect(drafts).toHaveLength(1);
+    expect(drafts[0]?.title).toBe("Submit the report");
+    expect(drafts[0]?.priority).toBe("high");
+    expect(drafts[0]?.dueLocal).toBe("2026-12-04T15:00");
+  });
+
+  it("F1: strips 来週の…までに around a Japanese weekday", () => {
+    const drafts = fallbackExtract("来週の月曜までに履歴書を送る", NOW, TZ);
+    expect(drafts).toHaveLength(1);
+    expect(drafts[0]?.title).toBe("履歴書を送る");
+    expect(drafts[0]?.dueLocal).toBe("2026-12-07T09:00");
+  });
+
+  it("F1: strips Arabic tomorrow including its tanwin", () => {
+    const drafts = fallbackExtract("غداً حليب", NOW, TZ);
+    expect(drafts).toHaveLength(1);
+    expect(drafts[0]?.title).toBe("حليب");
+    expect(drafts[0]?.dueLocal).toBe("2026-11-30T09:00");
+  });
 });

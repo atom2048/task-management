@@ -16,6 +16,11 @@ import type { PublicUser } from "../shared/types";
 import { handleChat, handleChatConfirm } from "./chat";
 import { buildGoogleAuthUrl, exchangeCode, fetchProfile } from "./oauth";
 import { handlePushKey, handlePushSubscribe, runReminders } from "./push";
+import {
+  destroyReminderScheduler,
+  reconcileReminderScheduler,
+  touchReminderScheduler,
+} from "./reminders-core";
 import { handleSync } from "./sync";
 import {
   getTaskRow,
@@ -374,13 +379,15 @@ async function routeRequest(
       if (!user) return error(401, "unauthorized");
       if (req.method !== "GET" && !csrfOk(req)) return error(403, "csrf_failed");
 
-      // Reminder delivery piggybacks on API traffic: the account's
-      // free cron budget (5 triggers) is fully used by other Yunedia
-      // services, so this app's schedule could not be registered.
-      // A 4-minute bucket counter elects one request to run the due
-      // reminder pass in the background; the scheduled() handler
-      // below takes over automatically if a cron slot is freed and
-      // the schedule is registered (see docs/RUNBOOK.md).
+      // Reminder delivery is event-driven via the per-user
+      // ReminderScheduler Durable Object alarm (see reminders-core.ts
+      // and docs/DESIGN.md §12.8): every reminder-changing route below
+      // asks the DO to re-derive its alarm, and /api/me reconciles on
+      // app boot. This piggyback pass is only the fallback for users
+      // the alarm path does not manage — the account's free cron
+      // budget is fully used by other Yunedia services, so no cron is
+      // registered. A 4-minute bucket counter elects one request to
+      // run the (claim-guarded) fallback pass in the background.
       if (ctx && typeof ctx.waitUntil === "function") {
         const bucket = String(Math.floor(Date.now() / 240000));
         const elected = await bumpCounter(env.DB, "cron", "reminders", bucket);
@@ -401,13 +408,38 @@ async function routeRequest(
         }
       }
 
-      if (path === "/api/me" && req.method === "GET") return json({ user: toPublicUser(user) });
+      // Ask the user's ReminderScheduler DO to re-derive its alarm
+      // after any route that can change reminders. Fire-and-forget:
+      // scheduling must never fail or delay the actual request.
+      const touchScheduler = () => {
+        if (ctx && typeof ctx.waitUntil === "function") {
+          ctx.waitUntil(touchReminderScheduler(env, user.id));
+        } else {
+          void touchReminderScheduler(env, user.id);
+        }
+      };
+
+      if (path === "/api/me" && req.method === "GET") {
+        // App boot: reconcile the alarm with D1 (throttled to 1/hour
+        // per user inside reconcileReminderScheduler).
+        if (ctx && typeof ctx.waitUntil === "function") {
+          ctx.waitUntil(reconcileReminderScheduler(env, user.id));
+        } else {
+          void reconcileReminderScheduler(env, user.id);
+        }
+        return json({ user: toPublicUser(user) });
+      }
       if (path === "/api/me" && req.method === "DELETE") {
         const body = (await req.json().catch(() => null)) as Record<string, unknown> | null;
         if (body?.confirm !== true) return error(400, "confirm_required");
         // FK cascades remove tasks, tags, messages, sessions, push
         // subscriptions, idempotency keys and the action log.
         await env.DB.prepare("DELETE FROM users WHERE id = ?1").bind(user.id).run();
+        if (ctx && typeof ctx.waitUntil === "function") {
+          ctx.waitUntil(destroyReminderScheduler(env, user.id));
+        } else {
+          void destroyReminderScheduler(env, user.id);
+        }
         return json(
           { ok: true },
           200,
@@ -442,25 +474,52 @@ async function routeRequest(
           .run();
         return json({ user: toPublicUser({ ...user, locale }) });
       }
-      if (path === "/api/tasks") return handleTasks(req, env, user);
+      if (path === "/api/tasks") {
+        const res = await handleTasks(req, env, user);
+        if (req.method !== "GET") touchScheduler();
+        return res;
+      }
       const restoreMatch = /^\/api\/tasks\/([0-9a-f-]{36})\/restore$/.exec(path);
       if (restoreMatch && req.method === "POST") {
-        return handleTaskById(req, env, user, restoreMatch[1] as string);
+        const res = await handleTaskById(req, env, user, restoreMatch[1] as string);
+        touchScheduler();
+        return res;
       }
       const taskMatch = /^\/api\/tasks\/([0-9a-f-]{36})$/.exec(path);
-      if (taskMatch) return handleTaskById(req, env, user, taskMatch[1] as string);
+      if (taskMatch) {
+        const res = await handleTaskById(req, env, user, taskMatch[1] as string);
+        if (req.method !== "GET") touchScheduler();
+        return res;
+      }
       if (path === "/api/tags") return handleTags(req, env, user);
       const tagMatch = /^\/api\/tags\/([0-9a-f-]{36})$/.exec(path);
       if (tagMatch) return handleTagById(req, env, user, tagMatch[1] as string);
-      if (path === "/api/chat") return handleChat(req, env, user);
-      if (path === "/api/chat/confirm") return handleChatConfirm(req, env, user);
+      if (path === "/api/chat") {
+        const res = await handleChat(req, env, user);
+        touchScheduler();
+        return res;
+      }
+      if (path === "/api/chat/confirm") {
+        const res = await handleChatConfirm(req, env, user);
+        touchScheduler();
+        return res;
+      }
       if (path === "/api/push/key" && req.method === "GET") return handlePushKey(env);
-      if (path === "/api/push/subscribe") return handlePushSubscribe(req, env, user);
-      if (path === "/api/sync") return handleSync(req, env, user.id);
+      if (path === "/api/push/subscribe") {
+        const res = await handlePushSubscribe(req, env, user);
+        touchScheduler();
+        return res;
+      }
+      if (path === "/api/sync") {
+        const res = await handleSync(req, env, user.id);
+        if (req.method === "POST") touchScheduler();
+        return res;
+      }
       if (path === "/api/undo" && req.method === "POST") {
         const undone = await performUndo(env.DB, user.id);
         if (!undone) return json({ undone: null });
         const tasks = await listTasks(env.DB, user.id);
+        touchScheduler();
         return json({ undone, tasks });
       }
       return error(404, "not_found");
@@ -470,6 +529,10 @@ async function routeRequest(
     return env.ASSETS.fetch(req);
 }
 
+// The Durable Object class must be exported from the Worker's main
+// module for the REMINDER_SCHEDULER binding to resolve.
+export { ReminderScheduler } from "./scheduler";
+
 export default {
   async fetch(req: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
     // Security headers go on every response, assets included — this
@@ -478,7 +541,11 @@ export default {
     return withSecurityHeaders(await routeRequest(req, env, ctx));
   },
 
-  // Cron (every 5 minutes): deliver due reminders via Web Push.
+  // Cron fallback (no schedule is registered — the account's free
+  // cron budget is used by other services): if a slot is ever freed
+  // and the schedule registered, this runs the same claim-guarded
+  // fallback pass as the piggyback election. The primary path is the
+  // ReminderScheduler alarm.
   async scheduled(
     _event: ScheduledEvent,
     env: Env,
