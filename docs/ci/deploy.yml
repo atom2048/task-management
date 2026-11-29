@@ -1,0 +1,35 @@
+name: Deploy
+
+# Manual or on-demand production deploy via wrangler. The day-to-day
+# deploy path used by the maintainer's automation is scripts/deploy.py
+# (Direct Upload); both produce the same configuration (see
+# wrangler.toml). Requires repository secrets:
+#   CLOUDFLARE_API_TOKEN    (Workers Scripts:Edit + D1:Edit, this account)
+#   CLOUDFLARE_ACCOUNT_ID
+on:
+  workflow_dispatch:
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci
+      - name: Secret scan
+        run: node scripts/secret-scan.mjs
+      - name: Typecheck
+        run: npm run typecheck
+      - name: Test
+        run: npm test
+      - name: Build client
+        run: npm run build
+      - name: Deploy with wrangler
+        uses: cloudflare/wrangler-action@v3
+        with:
+          apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          accountId: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          command: deploy --var APP_VERSION:${{ github.sha }}

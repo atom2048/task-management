@@ -38,6 +38,7 @@ export const EXTRACTION_JSON_SCHEMA = {
         properties: {
           title: { type: "string" },
           due_local: { type: ["string", "null"] },
+          due_has_time: { type: "boolean" },
           priority: {
             type: "string",
             enum: ["high", "medium", "low", "none"],
@@ -45,7 +46,7 @@ export const EXTRACTION_JSON_SCHEMA = {
           category: { type: "string", enum: [...CATEGORIES] },
           notes: { type: ["string", "null"] },
         },
-        required: ["title", "due_local", "priority", "category", "notes"],
+        required: ["title", "due_local", "due_has_time", "priority", "category", "notes"],
       },
     },
     reply: { type: "string" },
@@ -93,7 +94,11 @@ export function validateExtraction(raw: unknown): { tasks: TaskDraft[]; reply: s
     ) as Category;
     const notes =
       typeof t.notes === "string" && t.notes.trim() ? t.notes.trim().slice(0, 1000) : null;
-    tasks.push({ title, dueLocal: due, priority, category, notes });
+    // A date named without a time must stay date-only: the model marks
+    // it due_has_time=false and the time part is a placeholder that the
+    // UI never displays. Absent field (older outputs) defaults to true.
+    const dueHasTime = due === null ? true : t.due_has_time !== false;
+    tasks.push({ title, dueLocal: due, dueHasTime, priority, category, notes });
   }
   const reply = typeof obj.reply === "string" ? obj.reply.slice(0, 500) : "";
   return { tasks, reply };
@@ -103,9 +108,11 @@ export function validateExtraction(raw: unknown): { tasks: TaskDraft[]; reply: s
 // Regex fallback extractor.
 //
 // Used when Workers AI is unavailable, errors, exceeds the free neuron
-// budget, or returns output that fails validation. It understands a small,
-// deterministic set of date expressions in English and Japanese plus
-// explicit dates, so task creation never hard-depends on the AI.
+// budget, or returns output that fails validation. It understands a
+// deterministic set of date expressions: full coverage for English and
+// Japanese, relative days / in-N-days / weekday names / common time
+// notations for the other ten locales, plus explicit dates everywhere,
+// so task creation never hard-depends on the AI.
 // ---------------------------------------------------------------------------
 
 const WEEKDAYS_EN: Record<string, number> = {
@@ -119,6 +126,8 @@ interface ParsedDue {
   local: string;
   /** The matched source text, removed from the title. */
   matched: string;
+  /** True only when the text named an explicit time of day. */
+  hasTime: boolean;
 }
 
 function parseTime(text: string): { hour: number; minute: number; matched: string } | null {
@@ -152,6 +161,36 @@ function parseTime(text: string): { hour: number; minute: number; matched: strin
     const minute = m[2] ? Number(m[2]) : 0;
     if (hour <= 23 && minute <= 59) return { hour, minute, matched: m[0] };
   }
+  // Korean 오전/오후 N시.
+  m = /(오전|오후)\s*(\d{1,2})시(?:\s*(\d{1,2})분)?/.exec(text);
+  if (m) {
+    let hour = Number(m[2]);
+    if (m[1] === "오후" && hour < 12) hour += 12;
+    if (m[1] === "오전" && hour === 12) hour = 0;
+    return { hour, minute: m[3] ? Number(m[3]) : 0, matched: m[0] };
+  }
+  // Chinese 上午/下午 N点.
+  m = /(上午|下午)\s*(\d{1,2})[点點](?:(\d{1,2})分)?/.exec(text);
+  if (m) {
+    let hour = Number(m[2]);
+    if (m[1] === "下午" && hour < 12) hour += 12;
+    if (m[1] === "上午" && hour === 12) hour = 0;
+    return { hour, minute: m[3] ? Number(m[3]) : 0, matched: m[0] };
+  }
+  // German "15 Uhr" / "15 Uhr 30".
+  m = /(\d{1,2})\s*uhr(?:\s*(\d{1,2}))?/i.exec(text);
+  if (m) {
+    const hour = Number(m[1]);
+    const minute = m[2] ? Number(m[2]) : 0;
+    if (hour <= 23 && minute <= 59) return { hour, minute, matched: m[0] };
+  }
+  // French / Portuguese "15h" / "15h30".
+  m = /(\d{1,2})h(\d{2})?\b/.exec(text);
+  if (m) {
+    const hour = Number(m[1]);
+    const minute = m[2] ? Number(m[2]) : 0;
+    if (hour <= 23 && minute <= 59) return { hour, minute, matched: m[0] };
+  }
   return null;
 }
 
@@ -178,7 +217,7 @@ export function parseDue(text: string, now: Date, timeZone: string): ParsedDue |
         hour,
         minute,
       ),
-      matched: explicit[0],
+      matched: explicit[0], hasTime: time !== null,
     };
   }
   const mdJa = /(\d{1,2})月(\d{1,2})日/.exec(text);
@@ -191,21 +230,58 @@ export function parseDue(text: string, now: Date, timeZone: string): ParsedDue |
     ) {
       cand.year = year + 1;
     }
-    return { local: formatLocal(cand, hour, minute), matched: mdJa[0] };
+    return { local: formatLocal(cand, hour, minute), matched: mdJa[0], hasTime: time !== null };
+  }
+  // Multilingual relative days (es/fr/de/pt-BR/ko/zh-Hans/zh-Hant/id/ar).
+  // The Workers AI path is primary for signed-in chat; this widens the
+  // deterministic fallback so a degraded mode still understands the
+  // user's language. Matched text comes from the original string so
+  // the title cleanup in fallbackExtract can strip it.
+  // Note: JS \b is ASCII-based, so a trailing \b after "amanhã" never
+  // matches (ã is not in \w). Use a Unicode-letter lookahead instead.
+  const tomorrowI18n =
+    /\b(mañana|demain|morgen|amanhã|besok)(?![\p{L}])|내일|明天|明日|あした|غدًا|غدا/iu.exec(text);
+  if (tomorrowI18n && !/\btomorrow\b/.test(lower)) {
+    return {
+      local: formatLocal(addDays(today, 1), hour, minute),
+      matched: tomorrowI18n[0],
+      hasTime: time !== null,
+    };
+  }
+  const todayI18n =
+    /\b(hoy|heute|hoje)\b|aujourd'hui|오늘|今天|今日|hari ini|اليوم|आज/i.exec(text);
+  if (todayI18n && !/\btoday\b/.test(lower)) {
+    return { local: formatLocal(today, hour, minute), matched: todayI18n[0], hasTime: time !== null };
+  }
+  const inDaysI18n =
+    /\ben\s+(\d+)\s+d[ií]as?\b/i.exec(text) ??
+    /\bdans\s+(\d+)\s+jours?\b/i.exec(text) ??
+    /\bin\s+(\d+)\s+tagen?\b/i.exec(text) ??
+    /\bem\s+(\d+)\s+dias?\b/i.exec(text) ??
+    /(\d+)\s*일\s*(?:후|뒤)/.exec(text) ??
+    /(\d+)\s*天后/.exec(text) ??
+    /(\d+)\s*hari\s+lagi/i.exec(text);
+  if (inDaysI18n) {
+    return {
+      local: formatLocal(addDays(today, Number(inDaysI18n[1])), hour, minute),
+      matched: inDaysI18n[0],
+      hasTime: time !== null,
+    };
   }
   if (/\btomorrow\b/.test(lower) || text.includes("明日") || text.includes("あした")) {
     const matched = /\btomorrow\b/.exec(lower)?.[0] ?? (text.includes("明日") ? "明日" : "あした");
-    return { local: formatLocal(addDays(today, 1), hour, minute), matched };
+    return { local: formatLocal(addDays(today, 1), hour, minute), matched, hasTime: time !== null };
   }
   if (/\btoday\b/.test(lower) || text.includes("今日")) {
     const matched = /\btoday\b/.exec(lower)?.[0] ?? "今日";
-    return { local: formatLocal(today, hour, minute), matched };
+    return { local: formatLocal(today, hour, minute), matched, hasTime: time !== null };
   }
   const inDays = /\bin\s+(\d+)\s+days?\b/.exec(lower) ?? /(\d+)\s*日後/.exec(text);
   if (inDays) {
     return {
       local: formatLocal(addDays(today, Number(inDays[1])), hour, minute),
       matched: inDays[0],
+      hasTime: time !== null,
     };
   }
   const nextWk = /\bnext\s+week\b/.exec(lower) ?? /来週/.exec(text);
@@ -213,16 +289,77 @@ export function parseDue(text: string, now: Date, timeZone: string): ParsedDue |
   if (enWeekday) {
     const target = WEEKDAYS_EN[enWeekday[2] ?? ""] ?? 0;
     const d = nextWeekday(today, target, Boolean(enWeekday[1]));
-    return { local: formatLocal(d, hour, minute), matched: enWeekday[0] };
+    return { local: formatLocal(d, hour, minute), matched: enWeekday[0], hasTime: time !== null };
   }
   const jaWeekday = /(来週)?([日月火水木金土])曜/.exec(text);
   if (jaWeekday) {
     const target = WEEKDAYS_JA[jaWeekday[2] ?? ""] ?? 0;
     const d = nextWeekday(today, target, Boolean(jaWeekday[1]) || Boolean(nextWk));
-    return { local: formatLocal(d, hour, minute), matched: jaWeekday[0] };
+    return { local: formatLocal(d, hour, minute), matched: jaWeekday[0], hasTime: time !== null };
+  }
+  // Weekday names in the remaining locales. Group 1 (or the trailing
+  // group for Indonesian) marks the "next week" reading where the
+  // language expresses it that way.
+  const weekdayI18n: Array<{
+    re: RegExp;
+    map: Record<string, number>;
+    strict: (m: RegExpExecArray) => boolean;
+    day: (m: RegExpExecArray) => string;
+  }> = [
+    {
+      re: /\b(próximo|siguiente)?\s*(lunes|martes|miércoles|miercoles|jueves|viernes|sábado|sabado|domingo)\b/i,
+      map: { lunes: 1, martes: 2, "miércoles": 3, miercoles: 3, jueves: 4, viernes: 5, "sábado": 6, sabado: 6, domingo: 0 },
+      strict: (m) => Boolean(m[1]),
+      day: (m) => (m[2] ?? "").toLowerCase(),
+    },
+    {
+      re: /\b(prochain)?\s*(lundi|mardi|mercredi|jeudi|vendredi|samedi|dimanche)\b/i,
+      map: { lundi: 1, mardi: 2, mercredi: 3, jeudi: 4, vendredi: 5, samedi: 6, dimanche: 0 },
+      strict: (m) => Boolean(m[1]),
+      day: (m) => (m[2] ?? "").toLowerCase(),
+    },
+    {
+      re: /\b(nächsten|nächste)?\s*(montag|dienstag|mittwoch|donnerstag|freitag|samstag|sonnabend|sonntag)\b/i,
+      map: { montag: 1, dienstag: 2, mittwoch: 3, donnerstag: 4, freitag: 5, samstag: 6, sonnabend: 6, sonntag: 0 },
+      strict: (m) => Boolean(m[1]),
+      day: (m) => (m[2] ?? "").toLowerCase(),
+    },
+    {
+      re: /\b(próxima|próximo)?\s*(segunda|terça|terca|quarta|quinta|sexta|sábado|sabado|domingo)(?:-feira)?\b/i,
+      map: { segunda: 1, "terça": 2, terca: 2, quarta: 3, quinta: 4, sexta: 5, "sábado": 6, sabado: 6, domingo: 0 },
+      strict: (m) => Boolean(m[1]),
+      day: (m) => (m[2] ?? "").toLowerCase(),
+    },
+    {
+      re: /(다음\s*)?(월|화|수|목|금|토|일)요일/,
+      map: { 월: 1, 화: 2, 수: 3, 목: 4, 금: 5, 토: 6, 일: 0 },
+      strict: (m) => Boolean(m[1]),
+      day: (m) => m[2] ?? "",
+    },
+    {
+      re: /(下(?:个|個)?\s*)?(?:星期|周|週)([一二三四五六日天])/,
+      map: { 一: 1, 二: 2, 三: 3, 四: 4, 五: 5, 六: 6, 日: 0, 天: 0 },
+      strict: (m) => Boolean(m[1]),
+      day: (m) => m[2] ?? "",
+    },
+    {
+      re: /\b(senin|selasa|rabu|kamis|jumat|sabtu|minggu)(\s+depan)?\b/i,
+      map: { senin: 1, selasa: 2, rabu: 3, kamis: 4, jumat: 5, sabtu: 6, minggu: 0 },
+      strict: (m) => Boolean(m[2]),
+      day: (m) => (m[1] ?? "").toLowerCase(),
+    },
+  ];
+  for (const w of weekdayI18n) {
+    const m = w.re.exec(text);
+    if (m) {
+      const target = w.map[w.day(m)];
+      if (target === undefined) continue;
+      const d = nextWeekday(today, target, w.strict(m));
+      return { local: formatLocal(d, hour, minute), matched: m[0], hasTime: time !== null };
+    }
   }
   if (nextWk) {
-    return { local: formatLocal(addDays(today, 7), hour, minute), matched: nextWk[0] };
+    return { local: formatLocal(addDays(today, 7), hour, minute), matched: nextWk[0], hasTime: time !== null };
   }
   if (time) {
     // A bare time means today at that time (or tomorrow if already past).
@@ -231,6 +368,7 @@ export function parseDue(text: string, now: Date, timeZone: string): ParsedDue |
     return {
       local: formatLocal(past ? addDays(today, 1) : today, time.hour, time.minute),
       matched: time.matched,
+      hasTime: true,
     };
   }
   return null;
@@ -289,6 +427,7 @@ export function fallbackExtract(message: string, now: Date, timeZone: string): T
     drafts.push({
       title: title.slice(0, 200),
       dueLocal: due?.local ?? null,
+      dueHasTime: due ? due.hasTime : true,
       priority,
       category,
       notes: null,

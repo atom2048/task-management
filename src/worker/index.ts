@@ -12,45 +12,41 @@ import {
   signValue,
   verifySignedValue,
 } from "../shared/session";
-import { localToUtcIso } from "../shared/datetime";
-import type { ChatMessage, PublicUser, Task, TaskDraft } from "../shared/types";
+import type { PublicUser } from "../shared/types";
+import { handleChat, handleChatConfirm } from "./chat";
 import { buildGoogleAuthUrl, exchangeCode, fetchProfile } from "./oauth";
-import { extractTasks, type AiBindingLike } from "./ai";
+import { handlePushKey, handlePushSubscribe, runReminders } from "./push";
+import { handleSync } from "./sync";
+import {
+  getTaskRow,
+  insertTask,
+  listTags,
+  listTasks,
+  performUndo,
+  rowToTag,
+  softDeleteTask,
+  toFullTask,
+  updateTask,
+  type TagRow,
+} from "./tasks";
+import {
+  bumpCounter,
+  csrfOk,
+  error,
+  json,
+  minuteBucket,
+  newId,
+  nowIso,
+  withSecurityHeaders,
+  type Env,
+} from "./util";
+import { isUuid, sanitizeTaskInput, sanitizeTaskPatch, sanitizeTitle } from "./validate";
 
-export interface Env {
-  DB: D1Database;
-  AI?: AiBindingLike;
-  ASSETS: Fetcher;
-  GOOGLE_CLIENT_ID: string;
-  GOOGLE_CLIENT_SECRET: string;
-  SESSION_SECRET: string;
-  AI_MOCK?: string;
-}
+export type { Env };
 
 const SESSION_COOKIE = "tm_session";
 const OAUTH_COOKIE = "tm_oauth";
 const SESSION_TTL_SECONDS = 60 * 60 * 24 * 30; // 30 days
-
-// ---------------------------------------------------------------- utilities
-
-function json(data: unknown, status = 200, extra: Record<string, string> = {}): Response {
-  return new Response(JSON.stringify(data), {
-    status,
-    headers: { "Content-Type": "application/json; charset=utf-8", ...extra },
-  });
-}
-
-function error(status: number, code: string): Response {
-  return json({ error: code }, status);
-}
-
-function nowIso(): string {
-  return new Date().toISOString();
-}
-
-function newId(): string {
-  return crypto.randomUUID();
-}
 
 interface UserRow {
   id: string;
@@ -59,36 +55,6 @@ interface UserRow {
   name: string;
   picture: string | null;
   locale: string;
-}
-
-interface TaskRow {
-  id: string;
-  user_id: string;
-  title: string;
-  notes: string | null;
-  due_at: string | null;
-  priority: string;
-  category: string;
-  done: number;
-  source: string;
-  created_at: string;
-  updated_at: string;
-}
-
-function toTask(r: TaskRow): Task {
-  return {
-    id: r.id,
-    userId: r.user_id,
-    title: r.title,
-    notes: r.notes,
-    dueAt: r.due_at,
-    priority: r.priority as Task["priority"],
-    category: r.category as Task["category"],
-    done: r.done === 1,
-    source: r.source as Task["source"],
-    createdAt: r.created_at,
-    updatedAt: r.updated_at,
-  };
 }
 
 function toPublicUser(r: UserRow): PublicUser {
@@ -135,17 +101,6 @@ async function destroySession(req: Request, env: Env): Promise<void> {
   await env.DB.prepare("DELETE FROM sessions WHERE id = ?1")
     .bind(await sha256Hex(token))
     .run();
-}
-
-/** CSRF defence for mutations: SameSite=Lax cookie + Origin/Referer check. */
-function csrfOk(req: Request): boolean {
-  const origin = req.headers.get("Origin") ?? req.headers.get("Referer");
-  if (!origin) return true; // non-browser clients; cookie auth still required
-  try {
-    return new URL(origin).host === new URL(req.url).host;
-  } catch {
-    return false;
-  }
 }
 
 // -------------------------------------------------------------------- OAuth
@@ -234,64 +189,37 @@ async function handleAuthCallback(req: Request, env: Env): Promise<Response> {
 
 // ---------------------------------------------------------------------- API
 
-async function insertTask(
-  env: Env,
-  userId: string,
-  draft: TaskDraft,
-  source: "chat" | "manual",
-  timeZone: string,
-): Promise<Task> {
-  const id = newId();
-  const ts = nowIso();
-  const dueAt = draft.dueLocal ? localToUtcIso(draft.dueLocal, timeZone) : null;
-  await env.DB.prepare(
-    `INSERT INTO tasks (id, user_id, title, notes, due_at, priority, category, done, source, created_at, updated_at)
-     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 0, ?8, ?9, ?9)`,
-  )
-    .bind(id, userId, draft.title, draft.notes ?? null, dueAt, draft.priority, draft.category, source, ts)
-    .run();
-  const row = await env.DB.prepare("SELECT * FROM tasks WHERE id = ?1")
-    .bind(id)
-    .first<TaskRow>();
-  return toTask(row as TaskRow);
-}
-
 async function handleTasks(req: Request, env: Env, user: UserRow): Promise<Response> {
   const url = new URL(req.url);
   if (req.method === "GET") {
-    const q = (url.searchParams.get("q") ?? "").trim();
-    const stmt = q
-      ? env.DB.prepare(
-          `SELECT * FROM tasks WHERE user_id = ?1 AND (title LIKE ?2 OR notes LIKE ?2 OR category LIKE ?2)
-           ORDER BY done ASC, (due_at IS NULL) ASC, due_at ASC, created_at DESC LIMIT 500`,
-        ).bind(user.id, `%${q}%`)
-      : env.DB.prepare(
-          `SELECT * FROM tasks WHERE user_id = ?1
-           ORDER BY done ASC, (due_at IS NULL) ASC, due_at ASC, created_at DESC LIMIT 500`,
-        ).bind(user.id);
-    const { results } = await stmt.all<TaskRow>();
-    return json({ tasks: results.map(toTask) });
+    const q = (url.searchParams.get("q") ?? "").trim().toLowerCase();
+    let tasks = await listTasks(env.DB, user.id);
+    if (q) {
+      tasks = tasks.filter((t) =>
+        `${t.title} ${t.notes ?? ""} ${t.category}`.toLowerCase().includes(q),
+      );
+    }
+    tasks.sort((a, b) => {
+      if (a.done !== b.done) return a.done ? 1 : -1;
+      if (a.dueAt === null && b.dueAt !== null) return 1;
+      if (a.dueAt !== null && b.dueAt === null) return -1;
+      if (a.dueAt && b.dueAt && a.dueAt !== b.dueAt) return a.dueAt < b.dueAt ? -1 : 1;
+      return a.createdAt > b.createdAt ? -1 : 1;
+    });
+    return json({ tasks });
   }
   if (req.method === "POST") {
     const body = (await req.json().catch(() => null)) as Record<string, unknown> | null;
-    if (!body || typeof body.title !== "string" || !body.title.trim()) {
-      return error(400, "title_required");
+    if (!body) return error(400, "invalid_body");
+    const input = sanitizeTaskInput(body);
+    if (!input) return error(400, "title_required");
+    if (input.parentId && !(await getTaskRow(env.DB, user.id, input.parentId))) {
+      return error(400, "parent_not_found");
     }
-    const timeZone = typeof body.timezone === "string" ? body.timezone : "UTC";
-    const draft: TaskDraft = {
-      title: body.title.trim().slice(0, 200),
-      notes: typeof body.notes === "string" ? body.notes.slice(0, 1000) : null,
-      dueLocal: typeof body.dueLocal === "string" ? body.dueLocal : null,
-      priority: (["high", "medium", "low", "none"].includes(body.priority as string)
-        ? body.priority
-        : "none") as TaskDraft["priority"],
-      category: ([
-        "work", "personal", "shopping", "health", "finance", "study", "other",
-      ].includes(body.category as string)
-        ? body.category
-        : "other") as TaskDraft["category"],
-    };
-    const task = await insertTask(env, user.id, draft, "manual", timeZone);
+    const task = await insertTask(env.DB, user.id, input, "manual", {
+      log: true,
+      id: isUuid(body.id) ? body.id : undefined,
+    });
     return json({ task }, 201);
   }
   return error(405, "method_not_allowed");
@@ -303,128 +231,106 @@ async function handleTaskById(
   user: UserRow,
   id: string,
 ): Promise<Response> {
-  const existing = await env.DB.prepare("SELECT * FROM tasks WHERE id = ?1 AND user_id = ?2")
-    .bind(id, user.id)
-    .first<TaskRow>();
+  const url = new URL(req.url);
+  if (req.method === "POST" && url.pathname.endsWith("/restore")) {
+    const row = await getTaskRow(env.DB, user.id, id);
+    if (!row) return error(404, "task_not_found");
+    const res = await updateTask(env.DB, user.id, id, { deletedAt: null }, { log: true });
+    return json({ task: res?.task });
+  }
+  const existing = await getTaskRow(env.DB, user.id, id);
   if (!existing) return error(404, "task_not_found");
   if (req.method === "DELETE") {
-    await env.DB.prepare("DELETE FROM tasks WHERE id = ?1").bind(id).run();
+    if (url.searchParams.get("hard") === "1") {
+      await env.DB.prepare("DELETE FROM tasks WHERE id = ?1 AND user_id = ?2")
+        .bind(id, user.id)
+        .run();
+      return json({ ok: true });
+    }
+    await softDeleteTask(env.DB, user.id, id, { log: true });
     return json({ ok: true });
   }
   if (req.method === "PATCH") {
     const body = (await req.json().catch(() => null)) as Record<string, unknown> | null;
     if (!body) return error(400, "invalid_body");
+    const patch = sanitizeTaskPatch(body);
     const timeZone = typeof body.timezone === "string" ? body.timezone : "UTC";
-    const title =
-      typeof body.title === "string" && body.title.trim()
-        ? body.title.trim().slice(0, 200)
-        : existing.title;
-    const notes =
-      body.notes === null
-        ? null
-        : typeof body.notes === "string"
-          ? body.notes.slice(0, 1000)
-          : existing.notes;
-    let dueAt = existing.due_at;
-    if (body.dueLocal === null) dueAt = null;
-    else if (typeof body.dueLocal === "string") dueAt = localToUtcIso(body.dueLocal, timeZone);
-    const priority = (["high", "medium", "low", "none"].includes(body.priority as string)
-      ? body.priority
-      : existing.priority) as string;
-    const category = ([
-      "work", "personal", "shopping", "health", "finance", "study", "other",
-    ].includes(body.category as string)
-      ? body.category
-      : existing.category) as string;
-    const done = typeof body.done === "boolean" ? (body.done ? 1 : 0) : existing.done;
-    await env.DB.prepare(
-      `UPDATE tasks SET title = ?1, notes = ?2, due_at = ?3, priority = ?4, category = ?5,
-       done = ?6, updated_at = ?7 WHERE id = ?8`,
-    )
-      .bind(title, notes, dueAt, priority, category, done, nowIso(), id)
-      .run();
-    const row = await env.DB.prepare("SELECT * FROM tasks WHERE id = ?1")
-      .bind(id)
-      .first<TaskRow>();
-    return json({ task: toTask(row as TaskRow) });
+    if (patch.parentId && patch.parentId === id) return error(400, "parent_self");
+    if (patch.parentId && !(await getTaskRow(env.DB, user.id, patch.parentId))) {
+      return error(400, "parent_not_found");
+    }
+    const res = await updateTask(env.DB, user.id, id, patch, { log: true, timeZone });
+    if (!res) return error(404, "task_not_found");
+    return json({ task: res.task, spawnedId: res.spawnedId });
+  }
+  if (req.method === "GET") {
+    return json({ task: await toFullTask(env.DB, existing) });
   }
   return error(405, "method_not_allowed");
 }
 
-async function handleChat(req: Request, env: Env, user: UserRow): Promise<Response> {
+async function handleTags(req: Request, env: Env, user: UserRow): Promise<Response> {
   if (req.method === "GET") {
-    interface ChatRow {
-      id: string;
-      user_id: string;
-      role: "user" | "assistant";
-      content: string;
-      created_at: string;
-    }
-    const { results } = await env.DB.prepare(
-      "SELECT * FROM chat_messages WHERE user_id = ?1 ORDER BY created_at ASC LIMIT 200",
+    const tags = (await listTags(env.DB, user.id)).filter((t) => !t.deletedAt);
+    return json({ tags });
+  }
+  if (req.method === "POST") {
+    const body = (await req.json().catch(() => null)) as Record<string, unknown> | null;
+    const name = sanitizeTitle(body?.name).slice(0, 50);
+    if (!name) return error(400, "name_required");
+    const existing = await env.DB.prepare(
+      "SELECT * FROM tags WHERE user_id = ?1 AND name = ?2",
     )
-      .bind(user.id)
-      .all<ChatRow>();
-    const messages: ChatMessage[] = results.map((r) => ({
-      id: r.id,
-      userId: r.user_id,
-      role: r.role,
-      content: r.content,
-      createdAt: r.created_at,
-    }));
-    return json({ messages });
+      .bind(user.id, name)
+      .first<TagRow>();
+    if (existing) {
+      if (existing.deleted_at) {
+        await env.DB.prepare("UPDATE tags SET deleted_at = NULL, updated_at = ?1 WHERE id = ?2")
+          .bind(nowIso(), existing.id)
+          .run();
+      }
+      const row = await env.DB.prepare("SELECT * FROM tags WHERE id = ?1")
+        .bind(existing.id)
+        .first<TagRow>();
+      return json({ tag: rowToTag(row as TagRow) });
+    }
+    const tag: TagRow = {
+      id: isUuid(body?.id) ? (body.id as string) : newId(),
+      user_id: user.id,
+      name,
+      deleted_at: null,
+      created_at: nowIso(),
+      updated_at: nowIso(),
+    };
+    await env.DB.prepare(
+      "INSERT INTO tags (id, user_id, name, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?4)",
+    )
+      .bind(tag.id, tag.user_id, tag.name, tag.created_at)
+      .run();
+    return json({ tag: rowToTag(tag) }, 201);
   }
-  if (req.method !== "POST") return error(405, "method_not_allowed");
-  const body = (await req.json().catch(() => null)) as Record<string, unknown> | null;
-  const message = typeof body?.message === "string" ? body.message.trim() : "";
-  if (!message) return error(400, "message_required");
-  if (message.length > 4000) return error(400, "message_too_long");
-  const timeZone = typeof body?.timezone === "string" ? body.timezone : "UTC";
-  const locale = typeof body?.locale === "string" ? body.locale : user.locale;
+  return error(405, "method_not_allowed");
+}
 
-  const result = await extractTasks({
-    ai: env.AI,
-    mock: env.AI_MOCK === "1",
-    message,
-    now: new Date(),
-    timeZone,
-    locale,
-  });
-
-  const created: Task[] = [];
-  for (const draft of result.tasks) {
-    created.push(await insertTask(env, user.id, draft, "chat", timeZone));
+async function handleTagById(req: Request, env: Env, user: UserRow, id: string): Promise<Response> {
+  if (req.method === "DELETE") {
+    await env.DB.prepare(
+      "UPDATE tags SET deleted_at = ?1, updated_at = ?1 WHERE id = ?2 AND user_id = ?3",
+    )
+      .bind(nowIso(), id, user.id)
+      .run();
+    return json({ ok: true });
   }
-
-  const ts = nowIso();
-  const assistantText =
-    result.reply ||
-    (created.length > 0
-      ? `Added ${created.length} task${created.length > 1 ? "s" : ""}: ${created
-          .map((t) => t.title)
-          .join(", ")}`
-      : "I couldn't find a task in that message.");
-  const stmts = [
-    env.DB.prepare(
-      "INSERT INTO chat_messages (id, user_id, role, content, created_at) VALUES (?1, ?2, 'user', ?3, ?4)",
-    ).bind(newId(), user.id, message, ts),
-    env.DB.prepare(
-      "INSERT INTO chat_messages (id, user_id, role, content, created_at) VALUES (?1, ?2, 'assistant', ?3, ?4)",
-    ).bind(newId(), user.id, assistantText, ts),
-  ];
-  await env.DB.batch(stmts);
-
-  return json({
-    tasks: created,
-    reply: assistantText,
-    engine: result.engine,
-  });
+  return error(405, "method_not_allowed");
 }
 
 // -------------------------------------------------------------------- entry
 
-export default {
-  async fetch(req: Request, env: Env): Promise<Response> {
+async function routeRequest(
+  req: Request,
+  env: Env,
+  ctx?: ExecutionContext,
+): Promise<Response> {
     const url = new URL(req.url);
     const path = url.pathname;
 
@@ -449,11 +355,85 @@ export default {
     }
 
     if (path.startsWith("/api/")) {
+      // Health is public on purpose (monitoring): it reveals only
+      // liveness and binding presence, never user data.
+      if (path === "/api/health" && req.method === "GET") {
+        let dbOk = false;
+        try {
+          await env.DB.prepare("SELECT 1").first();
+          dbOk = true;
+        } catch {
+          dbOk = false;
+        }
+        return json(
+          { ok: dbOk, db: dbOk, ai: Boolean(env.AI), version: env.APP_VERSION ?? "dev" },
+          dbOk ? 200 : 503,
+        );
+      }
       const user = await currentUser(req, env);
       if (!user) return error(401, "unauthorized");
       if (req.method !== "GET" && !csrfOk(req)) return error(403, "csrf_failed");
 
+      // Reminder delivery piggybacks on API traffic: the account's
+      // free cron budget (5 triggers) is fully used by other Yunedia
+      // services, so this app's schedule could not be registered.
+      // A 4-minute bucket counter elects one request to run the due
+      // reminder pass in the background; the scheduled() handler
+      // below takes over automatically if a cron slot is freed and
+      // the schedule is registered (see docs/RUNBOOK.md).
+      if (ctx && typeof ctx.waitUntil === "function") {
+        const bucket = String(Math.floor(Date.now() / 240000));
+        const elected = await bumpCounter(env.DB, "cron", "reminders", bucket);
+        if (elected === 1) {
+          ctx.waitUntil(runReminders(env).catch(() => {}));
+        }
+      }
+
+      // Per-user rate limits (D1 counters, minute buckets). Chat is
+      // stricter because each call can spend Workers AI neurons.
+      if (req.method !== "GET") {
+        const bucket = minuteBucket();
+        const mutationCount = await bumpCounter(env.DB, "rl", user.id, bucket);
+        if (mutationCount > 120) return error(429, "rate_limited");
+        if (path === "/api/chat") {
+          const chatCount = await bumpCounter(env.DB, "rl-chat", user.id, bucket);
+          if (chatCount > 30) return error(429, "rate_limited");
+        }
+      }
+
       if (path === "/api/me" && req.method === "GET") return json({ user: toPublicUser(user) });
+      if (path === "/api/me" && req.method === "DELETE") {
+        const body = (await req.json().catch(() => null)) as Record<string, unknown> | null;
+        if (body?.confirm !== true) return error(400, "confirm_required");
+        // FK cascades remove tasks, tags, messages, sessions, push
+        // subscriptions, idempotency keys and the action log.
+        await env.DB.prepare("DELETE FROM users WHERE id = ?1").bind(user.id).run();
+        return json(
+          { ok: true },
+          200,
+          { "Set-Cookie": serializeCookie(SESSION_COOKIE, "", { maxAge: 0 }) },
+        );
+      }
+      if (path === "/api/export" && req.method === "GET") {
+        const tasks = await listTasks(env.DB, user.id, { includeDeleted: true });
+        const tags = await listTags(env.DB, user.id);
+        const { results: messages } = await env.DB.prepare(
+          "SELECT role, content, created_at FROM chat_messages WHERE user_id = ?1 ORDER BY created_at ASC",
+        )
+          .bind(user.id)
+          .all();
+        return json(
+          {
+            exportedAt: nowIso(),
+            user: { email: user.email, name: user.name },
+            tasks,
+            tags,
+            chatMessages: messages,
+          },
+          200,
+          { "Content-Disposition": 'attachment; filename="yunedia-tasks-export.json"' },
+        );
+      }
       if (path === "/api/me" && req.method === "PATCH") {
         const body = (await req.json().catch(() => null)) as Record<string, unknown> | null;
         const locale = typeof body?.locale === "string" ? body.locale.slice(0, 16) : user.locale;
@@ -463,13 +443,47 @@ export default {
         return json({ user: toPublicUser({ ...user, locale }) });
       }
       if (path === "/api/tasks") return handleTasks(req, env, user);
-      const m = /^\/api\/tasks\/([0-9a-f-]{36})$/.exec(path);
-      if (m) return handleTaskById(req, env, user, m[1] as string);
+      const restoreMatch = /^\/api\/tasks\/([0-9a-f-]{36})\/restore$/.exec(path);
+      if (restoreMatch && req.method === "POST") {
+        return handleTaskById(req, env, user, restoreMatch[1] as string);
+      }
+      const taskMatch = /^\/api\/tasks\/([0-9a-f-]{36})$/.exec(path);
+      if (taskMatch) return handleTaskById(req, env, user, taskMatch[1] as string);
+      if (path === "/api/tags") return handleTags(req, env, user);
+      const tagMatch = /^\/api\/tags\/([0-9a-f-]{36})$/.exec(path);
+      if (tagMatch) return handleTagById(req, env, user, tagMatch[1] as string);
       if (path === "/api/chat") return handleChat(req, env, user);
+      if (path === "/api/chat/confirm") return handleChatConfirm(req, env, user);
+      if (path === "/api/push/key" && req.method === "GET") return handlePushKey(env);
+      if (path === "/api/push/subscribe") return handlePushSubscribe(req, env, user);
+      if (path === "/api/sync") return handleSync(req, env, user.id);
+      if (path === "/api/undo" && req.method === "POST") {
+        const undone = await performUndo(env.DB, user.id);
+        if (!undone) return json({ undone: null });
+        const tasks = await listTasks(env.DB, user.id);
+        return json({ undone, tasks });
+      }
       return error(404, "not_found");
     }
 
     // Everything else: static assets (SPA).
     return env.ASSETS.fetch(req);
+}
+
+export default {
+  async fetch(req: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
+    // Security headers go on every response, assets included — this
+    // is why the deployed assets config runs the worker first for all
+    // paths (see docs/DESIGN.md §12.5).
+    return withSecurityHeaders(await routeRequest(req, env, ctx));
+  },
+
+  // Cron (every 5 minutes): deliver due reminders via Web Push.
+  async scheduled(
+    _event: ScheduledEvent,
+    env: Env,
+    ctx: ExecutionContext,
+  ): Promise<void> {
+    ctx.waitUntil(runReminders(env));
   },
 };

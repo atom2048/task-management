@@ -1,4 +1,9 @@
-// task-management client: full-screen chat + task list, offline queue, PWA.
+// task-management client: local-first chat + task manager.
+//
+// IndexedDB (store.ts) is the source of truth: the app opens instantly
+// and works fully offline and logged out. Signing in merges local data
+// into the account and keeps devices in sync. Chat uses the server AI
+// when signed in, and the deterministic local extractor when not.
 
 import {
   LOCALES,
@@ -10,8 +15,12 @@ import {
   t,
   type Locale,
 } from "./i18n";
-import { CATEGORIES, type Category, type Priority, type PublicUser, type Task } from "../shared/types";
-import { utcIsoToLocal } from "../shared/datetime";
+import { msg } from "../shared/catalog";
+import { CATEGORIES, type Category, type Priority, type PublicUser, type Tag, type Task } from "../shared/types";
+import { fallbackExtract } from "../shared/extract";
+import { localToUtcIso, utcIsoToLocal } from "../shared/datetime";
+import type { RecurrenceRule } from "../shared/recurrence";
+import * as store from "./store";
 
 const $ = <T extends HTMLElement>(sel: string) => document.querySelector(sel) as T;
 
@@ -19,38 +28,12 @@ const tz = Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC";
 
 // --------------------------------------------------------------------- API
 
-interface QueuedRequest {
-  method: string;
-  path: string;
-  body?: unknown;
-  chatMessage?: string;
-}
-
-const QUEUE_KEY = "tm.queue.v1";
-
-function loadQueue(): QueuedRequest[] {
-  try {
-    return JSON.parse(localStorage.getItem(QUEUE_KEY) ?? "[]") as QueuedRequest[];
-  } catch {
-    return [];
-  }
-}
-
-function saveQueue(q: QueuedRequest[]): void {
-  try {
-    localStorage.setItem(QUEUE_KEY, JSON.stringify(q));
-  } catch {
-    /* ignore */
-  }
-}
-
-function enqueue(item: QueuedRequest): void {
-  const q = loadQueue();
-  q.push(item);
-  saveQueue(q);
-}
-
 class OfflineError extends Error {}
+class ApiError extends Error {
+  constructor(public status: number, public code: string) {
+    super(code);
+  }
+}
 
 async function api<T>(method: string, path: string, body?: unknown): Promise<T> {
   let res: Response;
@@ -64,34 +47,24 @@ async function api<T>(method: string, path: string, body?: unknown): Promise<T> 
   } catch {
     throw new OfflineError("network");
   }
-  if (res.status === 401) {
-    showSignin();
-    throw new Error("unauthorized");
+  if (!res.ok) {
+    const data = (await res.json().catch(() => ({}))) as { error?: string };
+    throw new ApiError(res.status, data.error ?? `http_${res.status}`);
   }
-  if (!res.ok) throw new Error(`api ${res.status}`);
   return (await res.json()) as T;
-}
-
-async function apiMutation(method: string, path: string, body?: unknown): Promise<void> {
-  try {
-    await api(method, path, body);
-  } catch (e) {
-    if (e instanceof OfflineError) {
-      enqueue({ method, path, body });
-      updateOfflineBanner();
-      return;
-    }
-    throw e;
-  }
 }
 
 // ------------------------------------------------------------------- state
 
 let user: PublicUser | null = null;
 let tasks: Task[] = [];
+let tags: Tag[] = [];
 let filter: "all" | "today" | "upcoming" | "overdue" | "done" = "all";
+let tagFilter: string | null = null;
 let searchQuery = "";
 let editingId: string | null = null;
+let editingTagIds: string[] = [];
+let booted = false;
 
 // ----------------------------------------------------------------- helpers
 
@@ -99,6 +72,38 @@ function esc(s: string): string {
   const d = document.createElement("div");
   d.textContent = s;
   return d.innerHTML;
+}
+
+function vibrate(): void {
+  try {
+    navigator.vibrate?.(10);
+  } catch {
+    /* unsupported */
+  }
+}
+
+let toastTimer = 0;
+function toast(text: string, actionLabel?: string, action?: () => void): void {
+  const el = $("#toast");
+  el.innerHTML = "";
+  const span = document.createElement("span");
+  span.textContent = text;
+  el.appendChild(span);
+  if (actionLabel && action) {
+    const btn = document.createElement("button");
+    btn.className = "toast-action";
+    btn.textContent = actionLabel;
+    btn.addEventListener("click", () => {
+      el.hidden = true;
+      action();
+    });
+    el.appendChild(btn);
+  }
+  el.hidden = false;
+  window.clearTimeout(toastTimer);
+  toastTimer = window.setTimeout(() => {
+    el.hidden = true;
+  }, 5000);
 }
 
 function localDateOf(iso: string): string {
@@ -113,43 +118,70 @@ function dueLabel(task: Task): { text: string; cls: string } | null {
   if (!task.dueAt) return null;
   const dueDay = localDateOf(task.dueAt);
   const today = todayLocal();
-  const time = new Intl.DateTimeFormat(getLocale(), {
-    hour: "numeric",
-    minute: "2-digit",
-    timeZone: tz,
-  }).format(new Date(task.dueAt));
-  if (!task.done && task.dueAt < new Date().toISOString()) {
-    return { text: `${t("task.overdue")} · ${time}`, cls: "due-overdue" };
-  }
-  if (dueDay === today) return { text: `${t("task.today")} · ${time}`, cls: "due-soon" };
-  const tomorrow = utcIsoToLocal(
-    new Date(Date.now() + 24 * 3600 * 1000).toISOString(),
-    tz,
-  ).slice(0, 10);
-  if (dueDay === tomorrow) return { text: `${t("task.tomorrow")} · ${time}`, cls: "" };
-  const date = new Intl.DateTimeFormat(getLocale(), {
+  const time = task.dueHasTime
+    ? new Intl.DateTimeFormat(getLocale(), {
+        hour: "numeric",
+        minute: "2-digit",
+        timeZone: tz,
+      }).format(new Date(task.dueAt))
+    : null;
+  const dateFmt = new Intl.DateTimeFormat(getLocale(), {
     month: "short",
     day: "numeric",
     weekday: "short",
     timeZone: tz,
-  }).format(new Date(task.dueAt));
-  return { text: `${date} · ${time}`, cls: "" };
+  });
+  if (!task.done && task.dueAt < new Date().toISOString()) {
+    return {
+      text: time ? `${t("task.overdue")} · ${time}` : t("task.overdue"),
+      cls: "due-overdue",
+    };
+  }
+  if (dueDay === today) {
+    return { text: time ? `${t("task.today")} · ${time}` : t("task.today"), cls: "due-soon" };
+  }
+  const tomorrow = utcIsoToLocal(
+    new Date(Date.now() + 24 * 3600 * 1000).toISOString(),
+    tz,
+  ).slice(0, 10);
+  if (dueDay === tomorrow) {
+    return { text: time ? `${t("task.tomorrow")} · ${time}` : t("task.tomorrow"), cls: "" };
+  }
+  const date = dateFmt.format(new Date(task.dueAt));
+  return { text: time ? `${date} · ${time}` : date, cls: "" };
 }
 
-function updateOfflineBanner(): void {
-  const banner = $("#offline-banner");
-  const show = !navigator.onLine || loadQueue().length > 0;
-  banner.hidden = !show;
+function updateBanners(pending = 0): void {
+  const offline = $("#offline-banner");
+  offline.hidden = navigator.onLine && pending === 0;
+  $("#local-banner").hidden = store.isSignedIn();
 }
 
 // -------------------------------------------------------------------- chat
 
-function addBubble(role: "user" | "assistant", content: string, chips: string[] = []): void {
+interface ChatResponse {
+  tasks: Task[];
+  reply: string;
+  replyKey: string | null;
+  replyParams: Record<string, string | number> | null;
+  engine: "ai" | "fallback";
+  pending?: { id: string; text: string } | null;
+  notice?: string | null;
+}
+
+function addBubble(
+  role: "user" | "assistant",
+  content: string,
+  chips: string[] = [],
+  pending?: { id: string; text: string } | null,
+): void {
   const list = $("#chat-list");
   $("#chat-empty").style.display = "none";
   const div = document.createElement("div");
   div.className = `bubble ${role}`;
-  div.textContent = content;
+  const body = document.createElement("div");
+  body.textContent = content;
+  div.appendChild(body);
   if (chips.length > 0) {
     const wrap = document.createElement("div");
     wrap.className = "task-chips";
@@ -161,41 +193,114 @@ function addBubble(role: "user" | "assistant", content: string, chips: string[] 
     }
     div.appendChild(wrap);
   }
+  if (pending) {
+    const row = document.createElement("div");
+    row.className = "confirm-row";
+    const yes = document.createElement("button");
+    yes.className = "primary-btn small";
+    yes.textContent = t("chat.confirm");
+    yes.addEventListener("click", () => {
+      row.remove();
+      void confirmPending(pending.id, true);
+    });
+    const no = document.createElement("button");
+    no.className = "ghost-btn small";
+    no.textContent = t("task.cancel");
+    no.addEventListener("click", () => {
+      row.remove();
+      void confirmPending(pending.id, false);
+    });
+    row.appendChild(yes);
+    row.appendChild(no);
+    div.appendChild(row);
+  }
   list.appendChild(div);
   list.scrollTop = list.scrollHeight;
 }
 
+async function confirmPending(id: string, ok: boolean): Promise<void> {
+  try {
+    const res = await api<ChatResponse>("POST", "/api/chat/confirm", { id, ok });
+    addBubble("assistant", renderReply(res), res.tasks.map((x) => x.title));
+    if (res.tasks.length > 0) await store.ingestServerTasks(res.tasks);
+    void store.syncNow();
+  } catch {
+    addBubble("assistant", t("common.error"));
+  }
+}
+
+function renderReply(res: ChatResponse): string {
+  let text = res.reply;
+  if (res.replyKey) {
+    text = msg(getLocale(), res.replyKey, res.replyParams ?? {});
+  }
+  if (res.notice === "ai_cap") text += `\n${t("chat.aiCapNotice")}`;
+  if (res.engine === "fallback" && !res.replyKey) {
+    text += `\n${t("chat.aiUnavailable")}`;
+  }
+  return text;
+}
+
 async function loadChat(): Promise<void> {
-  const { messages } = await api<{ messages: Array<{ role: "user" | "assistant"; content: string }> }>(
-    "GET",
-    "/api/chat",
-  );
+  if (!store.isSignedIn()) return;
+  const { messages } = await api<{
+    messages: Array<{
+      role: "user" | "assistant";
+      content: string;
+      i18nKey: string | null;
+      i18nParams: Record<string, string | number> | null;
+    }>;
+  }>("GET", "/api/chat");
   $("#chat-list").innerHTML = "";
   if (messages.length === 0) {
     $("#chat-empty").style.display = "";
   }
-  for (const m of messages) addBubble(m.role, m.content);
-}
-
-interface ChatResponse {
-  tasks: Task[];
-  reply: string;
-  engine: "ai" | "fallback";
-}
-
-function localizedReply(res: ChatResponse): string {
-  if (res.engine === "ai" && res.reply) return res.reply;
-  if (res.tasks.length === 0) return t("chat.noTask");
-  const titles = res.tasks.map((x) => x.title).join(", ");
-  const base =
-    res.tasks.length === 1
-      ? t("chat.addedOne", { titles })
-      : t("chat.addedMany", { count: res.tasks.length, titles });
-  return res.engine === "fallback" ? `${base}\n${t("chat.aiUnavailable")}` : base;
+  for (const m of messages) {
+    const text = m.i18nKey
+      ? msg(getLocale(), m.i18nKey, m.i18nParams ?? {})
+      : m.content;
+    addBubble(m.role, text);
+  }
 }
 
 async function sendChat(message: string): Promise<void> {
   addBubble("user", message);
+  if (!store.isSignedIn()) {
+    // Logged out: deterministic local extraction, persisted locally.
+    const drafts = fallbackExtract(message, new Date(), tz);
+    const created: Task[] = [];
+    for (const d of drafts) {
+      created.push(
+        await store.createTaskLocal({
+          title: d.title,
+          notes: d.notes ?? null,
+          dueAt: d.dueLocal ? localToUtcIso(d.dueLocal, tz) : null,
+          dueHasTime: d.dueHasTime ?? true,
+          priority: d.priority,
+          category: d.category,
+          done: false,
+          source: "chat",
+          parentId: null,
+          recurrence: null,
+          seriesId: null,
+          tagIds: [],
+        }),
+      );
+    }
+    if (created.length === 0) {
+      addBubble("assistant", t("chat.noTask"));
+    } else {
+      const titles = created.map((x) => x.title).join(", ");
+      addBubble(
+        "assistant",
+        created.length === 1
+          ? t("chat.addedOne", { titles })
+          : t("chat.addedMany", { count: created.length, titles }),
+        created.map((x) => x.title),
+      );
+    }
+    return;
+  }
   const thinking = document.createElement("div");
   thinking.className = "bubble assistant thinking";
   thinking.textContent = t("chat.thinking");
@@ -208,36 +313,66 @@ async function sendChat(message: string): Promise<void> {
       locale: getLocale(),
     });
     thinking.remove();
-    addBubble("assistant", localizedReply(res), res.tasks.map((x) => x.title));
-    if (res.tasks.length > 0) await loadTasks();
+    addBubble("assistant", renderReply(res), res.tasks.map((x) => x.title), res.pending ?? null);
+    if (res.tasks.length > 0) await store.ingestServerTasks(res.tasks);
+    void store.syncNow();
   } catch (e) {
     thinking.remove();
-    if (e instanceof OfflineError) {
-      enqueue({ method: "POST", path: "/api/chat", chatMessage: message });
+    if (e instanceof ApiError && e.status === 429) {
+      addBubble("assistant", t("error.rateLimited"));
+    } else if (e instanceof OfflineError) {
       addBubble("assistant", t("chat.queuedOffline"));
-      updateOfflineBanner();
+      // Persist the intent locally as a plain task note via local extraction.
+      void sendChatLocalOnly(message);
     } else {
       addBubble("assistant", t("common.error"));
     }
   }
 }
 
+async function sendChatLocalOnly(message: string): Promise<void> {
+  const drafts = fallbackExtract(message, new Date(), tz);
+  for (const d of drafts) {
+    await store.createTaskLocal({
+      title: d.title,
+      notes: d.notes ?? null,
+      dueAt: d.dueLocal ? localToUtcIso(d.dueLocal, tz) : null,
+      dueHasTime: d.dueHasTime ?? true,
+      priority: d.priority,
+      category: d.category,
+      done: false,
+      source: "chat",
+      parentId: null,
+      recurrence: null,
+      seriesId: null,
+      tagIds: [],
+    });
+  }
+}
+
 // ------------------------------------------------------------------- tasks
 
-async function loadTasks(): Promise<void> {
-  const { tasks: list } = await api<{ tasks: Task[] }>("GET", "/api/tasks");
-  tasks = list;
+async function refreshFromStore(): Promise<void> {
+  tasks = await store.allTasks();
+  tags = await store.allTags();
   renderTasks();
+  renderTagChips();
+}
+
+function childrenOf(id: string): Task[] {
+  return tasks.filter((x) => x.parentId === id);
 }
 
 function visibleTasks(): Task[] {
   const today = todayLocal();
   return tasks.filter((task) => {
+    if (task.parentId) return false; // subtasks render under their parent
     if (searchQuery) {
       const q = searchQuery.toLowerCase();
       const hay = `${task.title} ${task.notes ?? ""} ${task.category}`.toLowerCase();
       if (!hay.includes(q)) return false;
     }
+    if (tagFilter && !task.tagIds.includes(tagFilter)) return false;
     switch (filter) {
       case "today":
         return !task.done && task.dueAt !== null && localDateOf(task.dueAt) === today;
@@ -253,50 +388,151 @@ function visibleTasks(): Task[] {
   });
 }
 
+function sortTasks(list: Task[]): Task[] {
+  return [...list].sort((a, b) => {
+    if (a.done !== b.done) return a.done ? 1 : -1;
+    if (a.dueAt === null && b.dueAt !== null) return 1;
+    if (a.dueAt !== null && b.dueAt === null) return -1;
+    if (a.dueAt && b.dueAt && a.dueAt !== b.dueAt) return a.dueAt < b.dueAt ? -1 : 1;
+    return a.createdAt > b.createdAt ? -1 : 1;
+  });
+}
+
+function tagName(id: string): string {
+  return tags.find((x) => x.id === id)?.name ?? "";
+}
+
+function taskCard(task: Task, depth = 0): HTMLElement {
+  const card = document.createElement("div");
+  card.className = `task-card${task.done ? " done" : ""}${depth > 0 ? " subtask" : ""}`;
+  card.setAttribute("role", "button");
+  card.setAttribute("tabindex", "0");
+  const due = dueLabel(task);
+  const pills: string[] = [];
+  if (due) pills.push(`<span class="meta-pill ${due.cls}">${esc(due.text)}</span>`);
+  if (task.priority !== "none") {
+    pills.push(
+      `<span class="meta-pill ${task.priority === "high" ? "prio-high" : ""}">${esc(t(`priority.${task.priority}`))}</span>`,
+    );
+  }
+  pills.push(`<span class="meta-pill">${esc(t(`category.${task.category}`))}</span>`);
+  if (task.recurrence) {
+    pills.push(`<span class="meta-pill">↻ ${esc(t(`recurrence.${task.recurrence.freq}`))}</span>`);
+  }
+  for (const id of task.tagIds) {
+    const name = tagName(id);
+    if (name) pills.push(`<span class="meta-pill tag-pill">#${esc(name)}</span>`);
+  }
+  const kids = childrenOf(task.id);
+  if (depth === 0 && kids.length > 0) {
+    const doneKids = kids.filter((k) => k.done).length;
+    pills.push(
+      `<span class="meta-pill">${esc(t("task.subtaskProgress", { done: doneKids, total: kids.length }))}</span>`,
+    );
+  }
+  card.innerHTML = `
+    <span class="check ${task.done ? "on" : ""}" role="checkbox" aria-checked="${task.done}" aria-label="${esc(t("task.markDone"))}">${task.done ? "✓" : ""}</span>
+    <span class="task-main">
+      <span class="task-title">${esc(task.title)}</span>
+      <span class="task-meta">${pills.join("")}</span>
+    </span>
+    <span class="swipe-hint swipe-left" aria-hidden="true">✓</span>
+    <span class="swipe-hint swipe-right" aria-hidden="true">🗑</span>`;
+  const check = card.querySelector(".check") as HTMLElement;
+  check.addEventListener("click", (ev) => {
+    ev.stopPropagation();
+    vibrate();
+    void toggleDone(task);
+  });
+  card.addEventListener("click", () => openSheet(task));
+  card.addEventListener("keydown", (ev) => {
+    if (ev.key === "Enter") openSheet(task);
+  });
+  attachSwipe(card, task);
+  return card;
+}
+
+/** Swipe right = complete toggle, swipe left = delete (with Undo toast). */
+function attachSwipe(card: HTMLElement, task: Task): void {
+  let startX = 0;
+  let dx = 0;
+  let dragging = false;
+  card.addEventListener("pointerdown", (ev) => {
+    startX = ev.clientX;
+    dx = 0;
+    dragging = true;
+  });
+  card.addEventListener("pointermove", (ev) => {
+    if (!dragging) return;
+    dx = ev.clientX - startX;
+    if (Math.abs(dx) > 8) {
+      card.style.transform = `translateX(${dx}px)`;
+      card.classList.toggle("swiping-right", dx > 0);
+      card.classList.toggle("swiping-left", dx < 0);
+    }
+  });
+  const end = () => {
+    if (!dragging) return;
+    dragging = false;
+    card.style.transform = "";
+    card.classList.remove("swiping-right", "swiping-left");
+    if (dx > 90) {
+      vibrate();
+      void toggleDone(task);
+    } else if (dx < -90) {
+      vibrate();
+      void deleteWithUndo(task);
+    }
+    dx = 0;
+  };
+  card.addEventListener("pointerup", end);
+  card.addEventListener("pointercancel", end);
+}
+
 function renderTasks(): void {
   const list = $("#task-list");
   list.innerHTML = "";
-  const vis = visibleTasks();
+  const vis = sortTasks(visibleTasks());
   $("#task-empty").hidden = vis.length > 0;
   $("#task-empty").textContent = t(searchQuery ? "tasks.emptySearch" : "tasks.empty");
   for (const task of vis) {
-    const card = document.createElement("div");
-    card.className = `task-card${task.done ? " done" : ""}`;
-    card.setAttribute("role", "button");
-    card.setAttribute("tabindex", "0");
-    const due = dueLabel(task);
-    const pills: string[] = [];
-    if (due) pills.push(`<span class="meta-pill ${due.cls}">${esc(due.text)}</span>`);
-    if (task.priority !== "none") {
-      pills.push(
-        `<span class="meta-pill ${task.priority === "high" ? "prio-high" : ""}">${esc(t(`priority.${task.priority}`))}</span>`,
-      );
+    list.appendChild(taskCard(task));
+    for (const kid of sortTasks(childrenOf(task.id))) {
+      list.appendChild(taskCard(kid, 1));
     }
-    pills.push(`<span class="meta-pill">${esc(t(`category.${task.category}`))}</span>`);
-    card.innerHTML = `
-      <span class="check ${task.done ? "on" : ""}" aria-hidden="true">${task.done ? "✓" : ""}</span>
-      <span class="task-main">
-        <span class="task-title">${esc(task.title)}</span>
-        <span class="task-meta">${pills.join("")}</span>
-      </span>`;
-    const check = card.querySelector(".check") as HTMLElement;
-    check.addEventListener("click", (ev) => {
-      ev.stopPropagation();
-      void toggleDone(task);
-    });
-    card.addEventListener("click", () => openSheet(task));
-    card.addEventListener("keydown", (ev) => {
-      if (ev.key === "Enter") openSheet(task);
-    });
-    list.appendChild(card);
   }
 }
 
 async function toggleDone(task: Task): Promise<void> {
-  task.done = !task.done;
-  renderTasks();
-  await apiMutation("PATCH", `/api/tasks/${task.id}`, { done: task.done, timezone: tz });
-  await loadTasks().catch(() => undefined);
+  await store.updateTaskLocal(task.id, { done: !task.done });
+}
+
+async function deleteWithUndo(task: Task): Promise<void> {
+  await store.deleteTaskLocal(task.id);
+  toast(t("tasks.deleted"), t("common.undo"), () => {
+    void store.undoLocal();
+  });
+}
+
+async function doUndo(): Promise<void> {
+  if (store.isSignedIn()) {
+    try {
+      const res = await api<{ undone: { kind: string; count: number } | null; tasks?: Task[] }>(
+        "POST",
+        "/api/undo",
+        {},
+      );
+      if (res.undone) {
+        toast(t("chat.undone"));
+        await store.syncNow();
+        return;
+      }
+    } catch {
+      /* fall through to local undo */
+    }
+  }
+  const ok = await store.undoLocal();
+  toast(ok ? t("chat.undone") : t("srv.nothingToUndo"));
 }
 
 function renderFilters(): void {
@@ -317,6 +553,23 @@ function renderFilters(): void {
     b.addEventListener("click", () => {
       filter = d.id;
       renderFilters();
+      renderTasks();
+    });
+    wrap.appendChild(b);
+  }
+}
+
+function renderTagChips(): void {
+  const wrap = $("#tag-chips");
+  if (!wrap) return;
+  wrap.innerHTML = "";
+  for (const tag of tags) {
+    const b = document.createElement("button");
+    b.className = `chip${tagFilter === tag.id ? " active" : ""}`;
+    b.textContent = `#${tag.name}`;
+    b.addEventListener("click", () => {
+      tagFilter = tagFilter === tag.id ? null : tag.id;
+      renderTagChips();
       renderTasks();
     });
     wrap.appendChild(b);
@@ -344,16 +597,88 @@ function fillPriorityLabels(): void {
   }
 }
 
-function openSheet(task: Task | null): void {
+function fillParentOptions(selected: string | null, selfId: string | null): void {
+  const sel = $("#f-parent") as HTMLSelectElement;
+  sel.innerHTML = "";
+  const none = document.createElement("option");
+  none.value = "";
+  none.textContent = t("task.parentNone");
+  sel.appendChild(none);
+  for (const task of tasks) {
+    if (task.parentId || task.id === selfId) continue;
+    const opt = document.createElement("option");
+    opt.value = task.id;
+    opt.textContent = task.title;
+    sel.appendChild(opt);
+  }
+  sel.value = selected ?? "";
+}
+
+function reminderChoice(task: Task | null): string {
+  if (!task?.remindAt || !task.dueAt) return "";
+  const delta = new Date(task.dueAt).getTime() - new Date(task.remindAt).getTime();
+  if (delta === 0) return "at";
+  if (delta === 3600_000) return "1h";
+  if (delta === 24 * 3600_000) return "1d";
+  return "at";
+}
+
+function renderEditingTagChips(): void {
+  const wrap = $("#f-tag-chips");
+  wrap.innerHTML = "";
+  for (const id of editingTagIds) {
+    const name = tagName(id);
+    if (!name) continue;
+    const chip = document.createElement("button");
+    chip.type = "button";
+    chip.className = "chip active";
+    chip.textContent = `#${name} ×`;
+    chip.addEventListener("click", () => {
+      editingTagIds = editingTagIds.filter((x) => x !== id);
+      renderEditingTagChips();
+    });
+    wrap.appendChild(chip);
+  }
+}
+
+function openSheet(task: Task | null, presetParent: string | null = null): void {
   editingId = task?.id ?? null;
+  editingTagIds = task ? [...task.tagIds] : [];
   $("#sheet-title").textContent = t(task ? "task.editTitle" : "task.new");
   ($("#f-title") as HTMLInputElement).value = task?.title ?? "";
   ($("#f-due") as HTMLInputElement).value = task?.dueAt ? utcIsoToLocal(task.dueAt, tz) : "";
   ($("#f-priority") as HTMLSelectElement).value = task?.priority ?? "none";
   ($("#f-notes") as HTMLTextAreaElement).value = task?.notes ?? "";
+  ($("#f-recurrence") as HTMLSelectElement).value = task?.recurrence?.freq ?? "";
+  ($("#f-reminder") as HTMLSelectElement).value = reminderChoice(task);
+  ($("#f-tags") as HTMLInputElement).value = "";
   fillCategoryOptions(task?.category ?? "other");
   fillPriorityLabels();
+  fillParentOptions(task?.parentId ?? presetParent, task?.id ?? null);
+  renderEditingTagChips();
   ($("#f-delete") as HTMLButtonElement).style.display = task ? "" : "none";
+  const sub = $("#subtask-section");
+  if (task) {
+    sub.hidden = false;
+    const kids = childrenOf(task.id);
+    $("#subtask-progress").textContent =
+      kids.length > 0
+        ? t("task.subtaskProgress", { done: kids.filter((k) => k.done).length, total: kids.length })
+        : "";
+    const list = $("#subtask-list");
+    list.innerHTML = "";
+    for (const kid of kids) {
+      const row = document.createElement("button");
+      row.type = "button";
+      row.className = "subtask-row";
+      row.textContent = `${kid.done ? "✓ " : ""}${kid.title}`;
+      row.addEventListener("click", () => openSheet(kid));
+      list.appendChild(row);
+    }
+    ($("#add-subtask") as HTMLButtonElement).onclick = () => openSheet(null, task.id);
+  } else {
+    sub.hidden = true;
+  }
   $("#sheet-backdrop").hidden = false;
   $("#task-sheet").hidden = false;
   ($("#f-title") as HTMLInputElement).focus();
@@ -365,45 +690,68 @@ function closeSheet(): void {
   editingId = null;
 }
 
+async function resolveTagIdsFromInput(): Promise<string[]> {
+  const raw = ($("#f-tags") as HTMLInputElement).value.trim();
+  const ids = [...editingTagIds];
+  if (raw) {
+    for (const name of raw.split(/[,\s]+/).map((s) => s.replace(/^#/, "").trim()).filter(Boolean)) {
+      let tag = tags.find((x) => x.name.toLowerCase() === name.toLowerCase());
+      if (!tag) tag = await store.createTagLocal(name.slice(0, 50));
+      if (!ids.includes(tag.id)) ids.push(tag.id);
+    }
+  }
+  return ids;
+}
+
 async function submitSheet(ev: Event): Promise<void> {
   ev.preventDefault();
   const dueRaw = ($("#f-due") as HTMLInputElement).value;
-  const payload = {
-    title: ($("#f-title") as HTMLInputElement).value.trim(),
-    dueLocal: dueRaw ? dueRaw : null,
+  const title = ($("#f-title") as HTMLInputElement).value.trim();
+  if (!title) return;
+  const dueAt = dueRaw ? localToUtcIso(dueRaw, tz) : null;
+  const recFreq = ($("#f-recurrence") as HTMLSelectElement).value;
+  const recurrence: RecurrenceRule | null = recFreq
+    ? { freq: recFreq as RecurrenceRule["freq"], interval: 1 }
+    : null;
+  const remChoice = ($("#f-reminder") as HTMLSelectElement).value;
+  let remindAt: string | null = null;
+  if (dueAt && remChoice) {
+    const delta = remChoice === "at" ? 0 : remChoice === "1h" ? 3600_000 : 24 * 3600_000;
+    remindAt = new Date(new Date(dueAt).getTime() - delta).toISOString();
+  }
+  const tagIds = await resolveTagIdsFromInput();
+  const parentSel = ($("#f-parent") as HTMLSelectElement).value;
+  const fields = {
+    title,
+    dueAt,
+    dueHasTime: dueRaw ? dueRaw.length > 10 : true,
     priority: ($("#f-priority") as HTMLSelectElement).value as Priority,
     category: ($("#f-category") as HTMLSelectElement).value as Category,
     notes: ($("#f-notes") as HTMLTextAreaElement).value.trim() || null,
-    timezone: tz,
+    recurrence,
+    remindAt,
+    tagIds,
+    parentId: parentSel || null,
   };
-  if (!payload.title) return;
   if (editingId) {
-    await apiMutation("PATCH", `/api/tasks/${editingId}`, payload);
+    await store.updateTaskLocal(editingId, fields);
   } else {
-    await apiMutation("POST", "/api/tasks", payload);
+    await store.createTaskLocal({ ...fields, done: false, source: "manual", seriesId: null });
   }
   closeSheet();
-  await loadTasks().catch(() => undefined);
 }
 
 // -------------------------------------------------------------------- views
 
-function showSignin(): void {
-  $("#signin-view").hidden = false;
-  $("#app-view").hidden = true;
-}
-
-function showApp(): void {
-  $("#signin-view").hidden = true;
-  $("#app-view").hidden = false;
-}
-
-function switchView(which: "chat" | "tasks"): void {
+function switchView(which: "chat" | "tasks" | "settings"): void {
   $("#chat-view").hidden = which !== "chat";
   $("#tasks-view").hidden = which !== "tasks";
+  $("#settings-view").hidden = which !== "settings";
   $("#nav-chat").classList.toggle("active", which === "chat");
   $("#nav-tasks").classList.toggle("active", which === "tasks");
-  if (which === "tasks") void loadTasks().catch(() => undefined);
+  $("#nav-settings").classList.toggle("active", which === "settings");
+  if (which === "tasks") void refreshFromStore();
+  if (which === "settings") renderSettings();
 }
 
 function fillLangSelect(sel: HTMLSelectElement): void {
@@ -425,41 +773,145 @@ async function changeLocale(loc: Locale): Promise<void> {
   }
   document.title = `${t("app.name")} — AI Task Manager`;
   renderFilters();
-  renderTasks();
+  void refreshFromStore();
+  renderSettings();
   if (user) {
-    await apiMutation("PATCH", "/api/me", { locale: loc });
+    await api("PATCH", "/api/me", { locale: loc }).catch(() => undefined);
+  }
+  if (store.isSignedIn()) void loadChat().catch(() => undefined);
+}
+
+// ------------------------------------------------------------------ settings
+
+type Theme = "system" | "light" | "dark";
+
+function applyTheme(theme: Theme): void {
+  if (theme === "system") {
+    document.documentElement.removeAttribute("data-theme");
+  } else {
+    document.documentElement.setAttribute("data-theme", theme);
+  }
+  try {
+    localStorage.setItem("tm.theme", theme);
+  } catch {
+    /* ignore */
+  }
+  ($("#theme-select") as HTMLSelectElement).value = theme;
+}
+
+function currentTheme(): Theme {
+  try {
+    const v = localStorage.getItem("tm.theme");
+    return v === "light" || v === "dark" ? v : "system";
+  } catch {
+    return "system";
   }
 }
 
-// -------------------------------------------------------------------- queue
+function urlBase64ToUint8Array(base64: string): Uint8Array {
+  const padding = "=".repeat((4 - (base64.length % 4)) % 4);
+  const b64 = (base64 + padding).replace(/-/g, "+").replace(/_/g, "/");
+  const raw = atob(b64);
+  const out = new Uint8Array(raw.length);
+  for (let i = 0; i < raw.length; i++) out[i] = raw.charCodeAt(i);
+  return out;
+}
 
-async function flushQueue(): Promise<void> {
-  if (!navigator.onLine) return;
-  const q = loadQueue();
-  if (q.length === 0) {
-    updateOfflineBanner();
+async function renderSettings(): Promise<void> {
+  const status = $("#account-status");
+  if (user) {
+    status.textContent = t("settings.signedInAs", { email: user.email });
+    $("#settings-signin").hidden = true;
+    ($("#delete-account-btn") as HTMLButtonElement).hidden = false;
+  } else {
+    status.textContent = t("settings.localAccount");
+    $("#settings-signin").hidden = false;
+    ($("#delete-account-btn") as HTMLButtonElement).hidden = true;
+  }
+  const pushStatus = $("#push-status");
+  const pushBtn = $("#push-enable") as HTMLButtonElement;
+  if (!("Notification" in window) || !("PushManager" in window)) {
+    pushStatus.textContent = t("settings.notificationsUnsupported");
+    pushBtn.disabled = true;
     return;
   }
-  const remaining: QueuedRequest[] = [];
-  for (const item of q) {
+  if (Notification.permission === "denied") {
+    pushStatus.textContent = t("settings.notificationsDenied");
+    pushBtn.disabled = true;
+    return;
+  }
+  try {
+    const reg = await navigator.serviceWorker.getRegistration();
+    const sub = await reg?.pushManager.getSubscription();
+    if (sub) {
+      pushStatus.textContent = t("settings.notificationsOn");
+      pushBtn.disabled = true;
+    } else {
+      pushStatus.textContent = "";
+      pushBtn.disabled = false;
+    }
+  } catch {
+    pushStatus.textContent = "";
+  }
+}
+
+async function enablePush(): Promise<void> {
+  try {
+    const permission = await Notification.requestPermission();
+    if (permission !== "granted") {
+      void renderSettings();
+      return;
+    }
+    const { publicKey } = await api<{ publicKey: string }>("GET", "/api/push/key");
+    const reg = await navigator.serviceWorker.ready;
+    const sub = await reg.pushManager.subscribe({
+      userVisibleOnly: true,
+      applicationServerKey: urlBase64ToUint8Array(publicKey) as BufferSource,
+    });
+    await api("POST", "/api/push/subscribe", sub.toJSON());
+    toast(t("settings.notificationsOn"));
+  } catch {
+    toast(t("common.error"));
+  }
+  void renderSettings();
+}
+
+async function exportData(): Promise<void> {
+  if (store.isSignedIn()) {
     try {
-      if (item.chatMessage) {
-        const res = await api<ChatResponse>("POST", "/api/chat", {
-          message: item.chatMessage,
-          timezone: tz,
-          locale: getLocale(),
-        });
-        addBubble("assistant", localizedReply(res), res.tasks.map((x) => x.title));
-      } else {
-        await api(item.method, item.path, item.body);
-      }
+      const data = await api<unknown>("GET", "/api/export");
+      downloadJson(data, "yunedia-tasks-export.json");
+      return;
     } catch {
-      remaining.push(item);
+      toast(t("common.error"));
+      return;
     }
   }
-  saveQueue(remaining);
-  updateOfflineBanner();
-  if (remaining.length < q.length) await loadTasks().catch(() => undefined);
+  downloadJson({ tasks: await store.allTasks(), tags: await store.allTags() }, "yunedia-tasks-export.json");
+}
+
+function downloadJson(data: unknown, filename: string): void {
+  const blob = new Blob([JSON.stringify(data, null, 2)], { type: "application/json" });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = filename;
+  a.click();
+  URL.revokeObjectURL(url);
+}
+
+async function deleteAccount(): Promise<void> {
+  if (!window.confirm(t("settings.deleteAccountConfirm"))) return;
+  try {
+    await api("DELETE", "/api/me", { confirm: true });
+  } catch {
+    toast(t("common.error"));
+    return;
+  }
+  await store.clearAllLocal();
+  await api("POST", "/auth/signout").catch(() => undefined);
+  toast(t("settings.deleteAccountDone"));
+  location.reload();
 }
 
 // --------------------------------------------------------------------- boot
@@ -467,22 +919,47 @@ async function flushQueue(): Promise<void> {
 async function boot(): Promise<void> {
   initLocale();
   applyI18n();
-  const signinLang = $("#signin-lang") as HTMLSelectElement;
+  applyTheme(currentTheme());
   const appLang = $("#app-lang") as HTMLSelectElement;
-  fillLangSelect(signinLang);
+  const settingsLang = $("#settings-lang") as HTMLSelectElement;
   fillLangSelect(appLang);
+  fillLangSelect(settingsLang);
   const onLang = (e: Event) => {
     const v = (e.target as HTMLSelectElement).value;
     if (LOCALES.includes(v as Locale)) void changeLocale(v as Locale);
   };
-  signinLang.addEventListener("change", onLang);
   appLang.addEventListener("change", onLang);
+  settingsLang.addEventListener("change", onLang);
+
+  store.configureStore({
+    onChange: () => {
+      if (booted) void refreshFromStore();
+    },
+    onSyncState: (pending) => updateBanners(pending),
+  });
+  await store.purgeOldTombstones();
+  await refreshFromStore();
+  $("#task-skeleton").hidden = true;
 
   $("#nav-chat").addEventListener("click", () => switchView("chat"));
   $("#nav-tasks").addEventListener("click", () => switchView("tasks"));
+  $("#nav-settings").addEventListener("click", () => switchView("settings"));
   $("#signout-btn").addEventListener("click", async () => {
     await api("POST", "/auth/signout").catch(() => undefined);
     location.reload();
+  });
+  $("#theme-btn").addEventListener("click", () => {
+    const cur = currentTheme();
+    const effective =
+      cur === "system"
+        ? window.matchMedia("(prefers-color-scheme: dark)").matches
+          ? "dark"
+          : "light"
+        : cur;
+    applyTheme(effective === "dark" ? "light" : "dark");
+  });
+  ($("#theme-select") as HTMLSelectElement).addEventListener("change", (e) => {
+    applyTheme((e.target as HTMLSelectElement).value as Theme);
   });
 
   const input = $("#chat-input") as HTMLTextAreaElement;
@@ -502,11 +979,11 @@ async function boot(): Promise<void> {
   sendBtn.disabled = true;
   $("#chat-form").addEventListener("submit", (ev) => {
     ev.preventDefault();
-    const msg = input.value.trim();
-    if (!msg) return;
+    const message = input.value.trim();
+    if (!message) return;
     input.value = "";
     autoGrow();
-    void sendChat(msg);
+    void sendChat(message);
   });
 
   ($("#task-search") as HTMLInputElement).addEventListener("input", (ev) => {
@@ -514,37 +991,71 @@ async function boot(): Promise<void> {
     renderTasks();
   });
   $("#task-add").addEventListener("click", () => openSheet(null));
+  $("#undo-btn").addEventListener("click", () => void doUndo());
   $("#sheet-backdrop").addEventListener("click", closeSheet);
   $("#f-cancel").addEventListener("click", closeSheet);
   $("#task-form").addEventListener("submit", (ev) => void submitSheet(ev));
   $("#f-delete").addEventListener("click", async () => {
     if (!editingId) return;
-    await apiMutation("DELETE", `/api/tasks/${editingId}`);
+    const task = tasks.find((x) => x.id === editingId);
     closeSheet();
-    await loadTasks().catch(() => undefined);
+    if (task) await deleteWithUndo(task);
   });
+  $("#f-tags").addEventListener("keydown", (ev) => {
+    if (ev.key === "Enter") {
+      ev.preventDefault();
+      void resolveTagIdsFromInput().then((ids) => {
+        editingTagIds = ids;
+        ($("#f-tags") as HTMLInputElement).value = "";
+        renderEditingTagChips();
+        void refreshFromStore();
+      });
+    }
+  });
+  $("#push-enable").addEventListener("click", () => void enablePush());
+  $("#export-btn").addEventListener("click", () => void exportData());
+  $("#delete-account-btn").addEventListener("click", () => void deleteAccount());
 
   window.addEventListener("online", () => {
-    updateOfflineBanner();
-    void flushQueue();
+    updateBanners();
+    void store.syncNow();
   });
-  window.addEventListener("offline", updateOfflineBanner);
-  updateOfflineBanner();
+  window.addEventListener("offline", () => updateBanners());
 
   if ("serviceWorker" in navigator) {
     navigator.serviceWorker.register("/sw.js").catch(() => undefined);
   }
 
+  // Determine auth state; the app is fully usable either way.
   try {
     const { user: me } = await api<{ user: PublicUser }>("GET", "/api/me");
     user = me;
-    showApp();
-    renderFilters();
-    await Promise.all([loadChat(), loadTasks()]);
-    void flushQueue();
+    store.setSignedIn(true);
+    ($("#signin-link") as HTMLElement).hidden = true;
+    ($("#signout-btn") as HTMLElement).hidden = false;
+    if (me.locale && LOCALES.includes(me.locale as Locale) && me.locale !== getLocale()) {
+      // Server-stored locale wins on a fresh device only when the user
+      // has not explicitly chosen one here.
+      const savedHere = (() => {
+        try {
+          return localStorage.getItem("tm.locale");
+        } catch {
+          return null;
+        }
+      })();
+      if (!savedHere) await changeLocale(me.locale as Locale);
+    }
+    await store.mergeLocalIntoAccount();
+    await loadChat().catch(() => undefined);
   } catch {
-    showSignin();
+    store.setSignedIn(false);
+    ($("#signin-link") as HTMLElement).hidden = false;
+    ($("#signout-btn") as HTMLElement).hidden = true;
   }
+  updateBanners();
+  renderFilters();
+  booted = true;
+  void refreshFromStore();
 }
 
 void boot();

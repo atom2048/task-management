@@ -21,39 +21,22 @@
     <div id="offline-banner" class="offline-banner" hidden>
       <span data-i18n="pwa.offlineBanner"></span>
     </div>
+    <div id="local-banner" class="local-banner" hidden>
+      <span data-i18n="chat.localMode"></span>
+      <a href="/auth/google" class="banner-link" data-i18n="header.signIn"></a>
+    </div>
 
-    <!-- Sign-in view -->
-    <main id="signin-view" class="signin" hidden>
-      <div class="glass signin-card">
-        <div class="logo" aria-hidden="true">✓</div>
-        <h1 data-i18n="auth.signInTitle"></h1>
-        <p data-i18n="auth.signInText"></p>
-        <a class="google-btn" href="/auth/google">
-          <svg width="18" height="18" viewBox="0 0 48 48" aria-hidden="true">
-            <path fill="#FFC107" d="M43.6 20.1H42V20H24v8h11.3C33.7 32.7 29.2 36 24 36c-6.6 0-12-5.4-12-12s5.4-12 12-12c3.1 0 5.8 1.2 8 3l5.7-5.7C34.3 6.1 29.3 4 24 4 13 4 4 13 4 24s9 20 20 20 20-9 20-20c0-1.3-.1-2.6-.4-3.9z"/>
-            <path fill="#FF3D00" d="M6.3 14.7l6.6 4.8C14.7 15.1 19 12 24 12c3.1 0 5.8 1.2 8 3l5.7-5.7C34.3 6.1 29.3 4 24 4 16.3 4 9.7 8.3 6.3 14.7z"/>
-            <path fill="#4CAF50" d="M24 44c5.2 0 9.9-2 13.4-5.2l-6.2-5.2C29.2 35.1 26.7 36 24 36c-5.2 0-9.6-3.3-11.3-8l-6.5 5C9.5 39.6 16.2 44 24 44z"/>
-            <path fill="#1976D2" d="M43.6 20.1H42V20H24v8h11.3c-.8 2.2-2.2 4.2-4.1 5.6l6.2 5.2C36.9 39.2 44 34 44 24c0-1.3-.1-2.6-.4-3.9z"/>
-          </svg>
-          <span data-i18n="auth.signInWithGoogle"></span>
-        </a>
-        <label class="lang-label">
-          <span data-i18n="settings.language"></span>
-          <select id="signin-lang" class="lang-select" aria-label="Language"></select>
-        </label>
-      </div>
-    </main>
-
-    <!-- App view -->
-    <div id="app-view" class="app" hidden>
+    <div id="app-view" class="app">
       <header class="glass header">
         <div class="header-title">
           <span class="logo small" aria-hidden="true">✓</span>
           <span data-i18n="app.name"></span>
         </div>
         <div class="header-actions">
+          <button id="theme-btn" class="ghost-btn" aria-label="Theme">◐</button>
           <select id="app-lang" class="lang-select" aria-label="Language"></select>
-          <button id="signout-btn" class="ghost-btn" data-i18n="auth.signOut"></button>
+          <a id="signin-link" class="ghost-btn" href="/auth/google" data-i18n="header.signIn" hidden></a>
+          <button id="signout-btn" class="ghost-btn" data-i18n="auth.signOut" hidden></button>
         </div>
       </header>
 
@@ -89,11 +72,48 @@
             data-i18n-ph="tasks.search"
             aria-label="Search tasks"
           />
+          <button id="undo-btn" class="ghost-btn" data-i18n="common.undo"></button>
           <div id="filter-chips" class="chips" role="tablist"></div>
+          <div id="tag-chips" class="chips" role="tablist"></div>
+        </div>
+        <div id="task-skeleton" class="task-list" hidden aria-hidden="true">
+          <div class="task-card skeleton"></div>
+          <div class="task-card skeleton"></div>
+          <div class="task-card skeleton"></div>
         </div>
         <div id="task-list" class="task-list"></div>
         <p id="task-empty" class="task-empty" data-i18n="tasks.empty" hidden></p>
         <button id="task-add" class="fab" aria-label="New task">+</button>
+      </section>
+
+      <!-- Settings -->
+      <section id="settings-view" class="view" aria-label="Settings" hidden>
+        <div class="settings-wrap">
+          <h2 data-i18n="settings.title"></h2>
+          <div class="setting-row">
+            <span data-i18n="settings.theme"></span>
+            <select id="theme-select">
+              <option value="system" data-i18n="settings.themeSystem"></option>
+              <option value="light" data-i18n="settings.themeLight"></option>
+              <option value="dark" data-i18n="settings.themeDark"></option>
+            </select>
+          </div>
+          <div class="setting-row">
+            <span data-i18n="settings.language"></span>
+            <select id="settings-lang" class="lang-select" aria-label="Language"></select>
+          </div>
+          <h3 data-i18n="settings.notifications"></h3>
+          <p id="push-status" class="setting-note"></p>
+          <button id="push-enable" class="primary-btn" data-i18n="settings.enableNotifications"></button>
+          <h3 data-i18n="settings.data"></h3>
+          <button id="export-btn" class="ghost-btn" data-i18n="settings.export"></button>
+          <h3 data-i18n="settings.account"></h3>
+          <p id="account-status" class="setting-note"></p>
+          <a id="settings-signin" class="google-btn" href="/auth/google" hidden>
+            <span data-i18n="auth.signInWithGoogle"></span>
+          </a>
+          <button id="delete-account-btn" class="danger-btn" data-i18n="settings.deleteAccount" hidden></button>
+        </div>
       </section>
 
       <!-- Bottom navigation -->
@@ -110,6 +130,13 @@
             <path d="m4 6 1 1 2-2M4 12l1 1 2-2M4 18l1 1 2-2" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
           </svg>
           <span data-i18n="nav.tasks"></span>
+        </button>
+        <button id="nav-settings" class="nav-btn">
+          <svg width="22" height="22" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+            <circle cx="12" cy="12" r="3.2" stroke="currentColor" stroke-width="1.8"/>
+            <path d="M12 2.8v3M12 18.2v3M2.8 12h3M18.2 12h3M5.5 5.5l2.1 2.1M16.4 16.4l2.1 2.1M18.5 5.5l-2.1 2.1M7.6 16.4l-2.1 2.1" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/>
+          </svg>
+          <span data-i18n="nav.settings"></span>
         </button>
       </nav>
     </div>
@@ -142,10 +169,46 @@
             <select id="f-category"></select>
           </label>
         </div>
+        <div class="form-row">
+          <label>
+            <span data-i18n="task.recurrence"></span>
+            <select id="f-recurrence">
+              <option value="" data-i18n="recurrence.none"></option>
+              <option value="daily" data-i18n="recurrence.daily"></option>
+              <option value="weekly" data-i18n="recurrence.weekly"></option>
+              <option value="monthly" data-i18n="recurrence.monthly"></option>
+              <option value="yearly" data-i18n="recurrence.yearly"></option>
+            </select>
+          </label>
+          <label>
+            <span data-i18n="task.reminder"></span>
+            <select id="f-reminder">
+              <option value="" data-i18n="reminder.none"></option>
+              <option value="at" data-i18n="reminder.atTime"></option>
+              <option value="1h" data-i18n="reminder.before1h"></option>
+              <option value="1d" data-i18n="reminder.before1d"></option>
+            </select>
+          </label>
+        </div>
+        <label>
+          <span data-i18n="task.parent"></span>
+          <select id="f-parent"></select>
+        </label>
+        <label>
+          <span data-i18n="task.tags"></span>
+          <input id="f-tags" data-i18n-ph="task.tagsPlaceholder" maxlength="200" />
+        </label>
+        <div id="f-tag-chips" class="chips"></div>
         <label>
           <span data-i18n="task.notes"></span>
           <textarea id="f-notes" rows="3" maxlength="1000"></textarea>
         </label>
+        <div id="subtask-section" hidden>
+          <h3 data-i18n="task.subtasks"></h3>
+          <p id="subtask-progress" class="setting-note"></p>
+          <div id="subtask-list"></div>
+          <button type="button" id="add-subtask" class="ghost-btn" data-i18n="task.addSubtask"></button>
+        </div>
         <div class="sheet-actions">
           <button type="button" id="f-delete" class="danger-btn" data-i18n="task.delete"></button>
           <span class="spacer"></span>
@@ -154,6 +217,8 @@
         </div>
       </form>
     </section>
+
+    <div id="toast" class="toast" hidden role="status"></div>
 
     <script type="module" src="./main.ts"></script>
   </body>
